@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -14,6 +15,66 @@ type Config struct {
 	DBMaxConnections int32
 	DBConnectTimeout time.Duration
 	DBQueryTimeout   time.Duration
+}
+
+type KafkaConfig struct {
+	Brokers             []string
+	Topic               string
+	ConsumerGroup       string
+	RelayBatchSize      int
+	RelayPollInterval   time.Duration
+	PublishTimeout      time.Duration
+	OutboxClaimLease    time.Duration
+	ConsumerPollRecords int
+}
+
+func LoadKafka() (KafkaConfig, error) { return LoadKafkaFromLookup(os.LookupEnv) }
+
+func LoadKafkaFromLookup(lookup func(string) (string, bool)) (KafkaConfig, error) {
+	var cfg KafkaConfig
+	brokers := lookupString(lookup, "ORDERFLOW_KAFKA_BROKERS", "127.0.0.1:9092")
+	for _, broker := range strings.Split(brokers, ",") {
+		broker = strings.TrimSpace(broker)
+		if broker == "" {
+			return KafkaConfig{}, fmt.Errorf("ORDERFLOW_KAFKA_BROKERS contains an empty address")
+		}
+		cfg.Brokers = append(cfg.Brokers, broker)
+	}
+	cfg.Topic = lookupString(lookup, "ORDERFLOW_KAFKA_TOPIC", "order.lifecycle.v1")
+	cfg.ConsumerGroup = lookupString(lookup, "ORDERFLOW_KAFKA_CONSUMER_GROUP", "orderflow-inbox-v1")
+	if strings.TrimSpace(cfg.Topic) == "" || strings.TrimSpace(cfg.ConsumerGroup) == "" {
+		return KafkaConfig{}, fmt.Errorf("Kafka topic and consumer group must not be empty")
+	}
+	var err error
+	cfg.RelayBatchSize, err = intEnv(lookup, "ORDERFLOW_RELAY_BATCH_SIZE", 50)
+	if err != nil || cfg.RelayBatchSize < 1 || cfg.RelayBatchSize > 1000 {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_RELAY_BATCH_SIZE must be from 1 to 1000")
+	}
+	cfg.RelayPollInterval, err = durationEnv(lookup, "ORDERFLOW_RELAY_POLL_INTERVAL", time.Second)
+	if err != nil || cfg.RelayPollInterval <= 0 {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_RELAY_POLL_INTERVAL must be positive")
+	}
+	cfg.PublishTimeout, err = durationEnv(lookup, "ORDERFLOW_KAFKA_PUBLISH_TIMEOUT", 5*time.Second)
+	if err != nil || cfg.PublishTimeout <= 0 {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_KAFKA_PUBLISH_TIMEOUT must be positive")
+	}
+	cfg.OutboxClaimLease, err = durationEnv(lookup, "ORDERFLOW_OUTBOX_CLAIM_LEASE", 5*time.Minute)
+	if err != nil || cfg.OutboxClaimLease/time.Duration(cfg.RelayBatchSize) < cfg.PublishTimeout {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_OUTBOX_CLAIM_LEASE must cover a serial publish batch")
+	}
+	cfg.ConsumerPollRecords, err = intEnv(lookup, "ORDERFLOW_KAFKA_CONSUMER_POLL_RECORDS", 1)
+	if err != nil || cfg.ConsumerPollRecords != 1 {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_KAFKA_CONSUMER_POLL_RECORDS must be 1 until ordered batch commits are implemented")
+	}
+	return cfg, nil
+}
+
+func lookupString(lookup func(string) (string, bool), key, fallback string) string {
+	value, ok := lookup(key)
+	if !ok || strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(value)
 }
 
 func Load() (Config, error) {

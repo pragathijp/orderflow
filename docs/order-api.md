@@ -1,6 +1,6 @@
 # Order API — Task 1.1.1
 
-This document covers the first implemented vertical slice: PostgreSQL-backed order acceptance and status retrieval. It does not change the approved target architecture. The API stores `order.created` in PostgreSQL's outbox but does not publish to Kafka; relay work belongs to Task 1.1.2.
+This document covers the PostgreSQL-backed order acceptance and status retrieval slice. The API still stores `order.created` in the same transaction and does not publish directly to Kafka. Task 1.1.2 adds the separate relay documented in [kafka-infrastructure.md](kafka-infrastructure.md).
 
 ## Configuration
 
@@ -108,6 +108,6 @@ go test ./internal/platform/postgres -run TestPostgres -count=1
 
 ## Implemented and deferred scope
 
-Implemented here: `order-api` create/status endpoints, validated environment configuration, pgx connection pool, four-table initial migration, PostgreSQL transaction and idempotency behavior, and tests.
+Implemented here: `order-api` create/status endpoints, validated environment configuration, pgx connection pool, initial order/outbox migration, PostgreSQL transaction and idempotency behavior, and tests. The second migration adds outbox lease fields and the durable Kafka inbox; it is not run automatically at API startup.
 
-Not implemented here: Kafka publication/relay, pricing, inventory reservation, notification delivery, Redis, authentication, retries/circuit breakers/rate limiting, Docker/Kubernetes assets, and chaos experiments. Idempotency retention remains unresolved; no automatic expiry/deletion policy is applied.
+Not implemented here: pricing, inventory reservation, notification delivery, Redis, authentication, Phase 2 retry/circuit-breaker/rate-limiting policies, Docker/Kubernetes assets, and chaos experiments. Kafka relay and reusable inbox infrastructure are covered by Task 1.1.2. Idempotency retention remains unresolved; no automatic expiry/deletion policy is applied.

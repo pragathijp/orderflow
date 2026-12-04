@@ -15,8 +15,8 @@ Acceptance criteria: reviewers agree on the correctness invariants; unresolved c
 Tasks:
 
 1. Implement the five required Go services: `order-api`, `pricing-worker`, `inventory-worker`, `notification-service`, and `mock-external-api`.
-2. Add PostgreSQL migrations and durable order acceptance with a transactional Kafka outbox; return accepted only after commit.
-3. Implement Kafka event envelopes and durable consumer inbox state. Commit business results, inbox terminal state, and outbox events atomically; do not hold database transactions across HTTP calls.
+2. Add PostgreSQL migrations and durable order acceptance with a transactional Kafka outbox; return accepted only after commit. **Task 1.1.1 is present; Task 1.1.2 now provides the outbox relay, Kafka contract/producer and durable inbox primitives.**
+3. Implement Kafka event envelopes and durable consumer inbox state. The Task 1.1.2 adapter persists receipt before offset commit and provides lease/transaction primitives; future workers must atomically commit business results, inbox terminal state, and outbox events and must not hold database transactions across HTTP calls.
 4. Implement pricing call to the local mock API, then inventory reservation after pricing completion; use conditional all-or-nothing stock updates.
 5. Implement stable notification IDs, notification records/outbox, RabbitMQ publisher confirms, and Mailpit delivery.
 

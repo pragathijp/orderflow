@@ -194,28 +194,25 @@ func testPostgresStore(t *testing.T) (*pgxpool.Pool, *postgres.Store) {
 		t.Fatalf("connect to isolated schema: %v", err)
 	}
 
-	migrationPath := filepath.Join("..", "..", "..", "db", "migrations", "000001_initial.sql")
-	migration, err := os.ReadFile(migrationPath)
+	migrationPaths, err := filepath.Glob(filepath.Join("..", "..", "..", "db", "migrations", "*.sql"))
 	if err != nil {
-		pool.Close()
-		_, _ = adminPool.Exec(context.Background(), `DROP SCHEMA "`+schema+`" CASCADE`)
-		adminPool.Close()
-		t.Fatalf("read migration %s: %v", migrationPath, err)
+		t.Fatal(err)
 	}
-	sqlText := string(migration)
-	upMarker := "-- +goose Up"
-	downMarker := "-- +goose Down"
-	upIndex := strings.Index(sqlText, upMarker)
-	downIndex := strings.Index(sqlText, downMarker)
-	if upIndex < 0 || downIndex <= upIndex {
-		t.Fatal("migration is missing Goose Up/Down markers")
-	}
-	upSQL := strings.TrimSpace(sqlText[upIndex+len(upMarker) : downIndex])
-	if _, err := pool.Exec(context.Background(), upSQL); err != nil {
-		pool.Close()
-		_, _ = adminPool.Exec(context.Background(), `DROP SCHEMA "`+schema+`" CASCADE`)
-		adminPool.Close()
-		t.Fatalf("apply migration in isolated test schema: %v", err)
+	for _, migrationPath := range migrationPaths {
+		migration, err := os.ReadFile(migrationPath)
+		if err != nil {
+			t.Fatalf("read migration %s: %v", migrationPath, err)
+		}
+		sqlText := string(migration)
+		upMarker, downMarker := "-- +goose Up", "-- +goose Down"
+		upIndex, downIndex := strings.Index(sqlText, upMarker), strings.Index(sqlText, downMarker)
+		if upIndex < 0 || downIndex <= upIndex {
+			t.Fatalf("migration %s is missing Goose Up/Down markers", migrationPath)
+		}
+		upSQL := strings.TrimSpace(sqlText[upIndex+len(upMarker) : downIndex])
+		if _, err := pool.Exec(context.Background(), upSQL); err != nil {
+			t.Fatalf("apply migration %s in isolated test schema: %v", migrationPath, err)
+		}
 	}
 
 	t.Cleanup(func() {

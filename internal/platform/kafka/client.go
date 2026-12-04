@@ -1,0 +1,136 @@
+package kafka
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/pragathijp/orderflow/internal/eventcontract"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+type Publisher interface {
+	Publish(context.Context, string, string, []byte) error
+	Close()
+}
+
+type Producer struct {
+	client  *kgo.Client
+	timeout time.Duration
+}
+
+func NewProducer(brokers []string, timeout time.Duration) (*Producer, error) {
+	if len(brokers) == 0 || timeout <= 0 {
+		return nil, errors.New("Kafka brokers and positive publish timeout are required")
+	}
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordDeliveryTimeout(timeout), kgo.MaxBufferedRecords(1000))
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka producer: %w", err)
+	}
+	return &Producer{client: client, timeout: timeout}, nil
+}
+
+func (p *Producer) Publish(ctx context.Context, topic, key string, value []byte) error {
+	if topic == "" || key == "" || len(value) == 0 {
+		return errors.New("Kafka topic, key, and value are required")
+	}
+	bounded, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	result := p.client.ProduceSync(bounded, &kgo.Record{Topic: topic, Key: []byte(key), Value: value})
+	if err := result.FirstErr(); err != nil {
+		return fmt.Errorf("publish Kafka record: %w", err)
+	}
+	return nil
+}
+
+func (p *Producer) Close() {
+	if p != nil && p.client != nil {
+		p.client.Close()
+	}
+}
+
+type Record struct {
+	Topic      string
+	Key, Value []byte
+	Offset     int64
+	Partition  int32
+}
+type InboxReceiver interface {
+	Receive(context.Context, string, []byte) (duplicate bool, err error)
+}
+type OffsetCommitter interface {
+	Commit(context.Context, Record) error
+}
+
+// Handle persists an inbox record before committing the broker offset.
+func Handle(ctx context.Context, consumer string, record Record, inbox InboxReceiver, committer OffsetCommitter) error {
+	if inbox == nil || committer == nil {
+		return errors.New("inbox and offset committer are required")
+	}
+	event, err := eventcontract.Unmarshal(record.Value)
+	if err != nil {
+		return err
+	}
+	if string(record.Key) != event.Aggregate.ID {
+		return errors.New("Kafka key must match event aggregate id")
+	}
+	if _, err := inbox.Receive(ctx, consumer, record.Value); err != nil {
+		return err
+	}
+	return committer.Commit(ctx, record)
+}
+
+type Consumer struct {
+	client        *kgo.Client
+	group, topic  string
+	pollRecords   int
+	commitTimeout time.Duration
+}
+
+func NewConsumer(brokers []string, topic, group string, pollRecords int) (*Consumer, error) {
+	if len(brokers) == 0 || topic == "" || group == "" || pollRecords != 1 {
+		return nil, errors.New("brokers, topic, group and single-record polling are required")
+	}
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup(group), kgo.ConsumeTopics(topic), kgo.DisableAutoCommit())
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka consumer: %w", err)
+	}
+	return &Consumer{client: client, group: group, topic: topic, pollRecords: pollRecords, commitTimeout: 5 * time.Second}, nil
+}
+
+func (c *Consumer) Run(ctx context.Context, receiver InboxReceiver) error {
+	for ctx.Err() == nil {
+		fetches := c.client.PollRecords(ctx, c.pollRecords)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errs := fetches.Errors(); len(errs) > 0 {
+			return fmt.Errorf("Kafka fetch error: %v", errs[0])
+		}
+		for _, record := range fetches.Records() {
+			wrapped := Record{Topic: record.Topic, Key: record.Key, Value: record.Value, Offset: record.Offset, Partition: record.Partition}
+			if err := Handle(ctx, c.group, wrapped, receiver, recordCommitter{client: c.client, record: record, timeout: c.commitTimeout}); err != nil {
+				return fmt.Errorf("receive Kafka event at %s/%d/%d: %w", record.Topic, record.Partition, record.Offset, err)
+			}
+		}
+	}
+	return nil
+}
+
+type recordCommitter struct {
+	client  *kgo.Client
+	record  *kgo.Record
+	timeout time.Duration
+}
+
+func (c recordCommitter) Commit(ctx context.Context, _ Record) error {
+	bounded, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.client.CommitRecords(bounded, c.record)
+}
+func (c *Consumer) Close() {
+	if c != nil && c.client != nil {
+		c.client.Close()
+	}
+}

@@ -1,6 +1,6 @@
 # OrderFlow engineering decisions (proposed)
 
-**Status:** This document distinguishes **accepted** design invariants, **proposed** implementation choices, and **unresolved** configuration/domain choices. Nothing here claims runtime behavior has been implemented or tested. See [architecture.md](architecture.md) for contracts and crash cases.
+**Status:** This document distinguishes **accepted** design invariants, **proposed** implementation choices, and **unresolved** configuration/domain choices. The Task 1.1.1 order API and Task 1.1.2 Kafka infrastructure have source code and unit tests in the repository; local PostgreSQL/Kafka runtime behavior is not claimed here. See [architecture.md](architecture.md) and [kafka-infrastructure.md](kafka-infrastructure.md) for contracts and recovery details.
 
 ## Accepted direction for implementation
 
@@ -48,6 +48,8 @@ Use cache-aside with TTL for tolerably stale reference/pricing data. Persist API
 
 Kafka gives replayable, keyed lifecycle history, with order ID as key for per-order ordering. RabbitMQ provides work-queue acknowledgements and redelivery for SMTP jobs. Durable queues/messages and publisher confirms improve persistence but do not replace consumer idempotency or HA topology. Notification outbox rows bridge the PostgreSQL-to-RabbitMQ boundary.
 
+**Accepted for Task 1.1.2:** use `github.com/twmb/franz-go/pkg/kgo` at v1.22.4, compatible with the repository's Go 1.27.4 toolchain. It provides synchronous producer results, explicit acknowledgements, manual consumer offset commits, and direct control of polling. The producer waits for all in-sync replicas; the local broker topology still determines what that acknowledgement means. Consumer polling is limited to one record until ordered batch-offset handling exists. See [kafka-infrastructure.md](kafka-infrastructure.md) for the current implementation boundary.
+
 ### Bounded failure handling
 
 Use timeouts, bounded retries with capped exponential backoff and jitter, concurrency limits, and circuit breaking for external dependencies. Retry only errors classified as transient and make attempt budgets observable. Infinite retries, unbounded goroutines, and unbounded broker prefetch are rejected because they amplify outages. Dead-letter queues and outbox backlog alarms make exhausted work inspectable.
@@ -88,6 +90,8 @@ Keep binaries in `cmd`, service-specific behavior in `internal`, schema history 
 
 ## Proposed vs unresolved
 
-**Proposed:** PostgreSQL claim/lease fields; recovery scanner; deterministic mock pricing API; stable pricing/notification IDs; database-backed notification retry schedule; a `notification_dlq_outbox` committed with `FAILED`, relayed with RabbitMQ publisher confirmation and routing checks before acknowledging the original source delivery; reconciliation for pending/discrepant DLQ rows; per-process rate-limit fallback during local Redis outage.
+**Accepted:** PostgreSQL transactional order/outbox write; Task 1.1.2 outbox claim token/expiry and conditional publish marking; Kafka at-least-once publication with stable event IDs and aggregate key; consumer inbox uniqueness/hash and receive-before-offset-commit; durable processing lease primitives. These do not implement pricing/inventory business handlers or a runtime recovery scanner.
+
+**Proposed:** future recovery scanner deployment and retention policy; deterministic mock pricing API; stable pricing/notification IDs; database-backed notification retry schedule; a `notification_dlq_outbox` committed with `FAILED`, relayed with RabbitMQ publisher confirmation and routing checks before acknowledging the original source delivery; reconciliation for pending/discrepant DLQ rows; per-process rate-limit fallback during local Redis outage.
 
 **Unresolved:** lease duration/renewal cadence; external API idempotency support and key retention; retry attempt/age budgets; exact operator retry authorization and quote reuse validity; DLQ retention, alert thresholds and redrive authorization; SMTP provider idempotency support (Mailpit is only a test sink); rate-limit values and whether any route must fail closed during Redis outage. These are configuration/product decisions, not guarantees implied by this design.

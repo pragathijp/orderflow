@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -45,14 +46,14 @@ type Order struct {
 }
 
 type EventEnvelope struct {
-	ID            string           `json:"id"`
-	Type          string           `json:"type"`
-	SchemaVersion int              `json:"schema_version"`
-	OccurredAt    time.Time        `json:"occurred_at"`
-	CorrelationID string           `json:"correlation_id"`
-	CausationID   *string          `json:"causation_id"`
-	Aggregate     EventAggregate   `json:"aggregate"`
-	Data          OrderCreatedData `json:"data"`
+	ID            string          `json:"id"`
+	Type          string          `json:"type"`
+	SchemaVersion int             `json:"schema_version"`
+	OccurredAt    time.Time       `json:"occurred_at"`
+	CorrelationID string          `json:"correlation_id"`
+	CausationID   *string         `json:"causation_id"`
+	Aggregate     EventAggregate  `json:"aggregate"`
+	Data          json.RawMessage `json:"data"`
 }
 
 type EventAggregate struct {

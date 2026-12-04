@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pragathijp/orderflow/internal/domain"
+	"github.com/pragathijp/orderflow/internal/eventcontract"
 )
 
 var (
@@ -107,6 +108,12 @@ func (s *Store) AcceptOrder(ctx context.Context, key string, request domain.Crea
 		return s.existingIdempotency(ctx, key, requestHash)
 	}
 
+	data, err := json.Marshal(domain.OrderCreatedData{
+		OrderID: orderID, Currency: request.Currency, Items: request.Items,
+	})
+	if err != nil {
+		return domain.AcceptedOrder{}, fmt.Errorf("encode order.created data: %w", err)
+	}
 	envelope := domain.EventEnvelope{
 		ID:            eventID,
 		Type:          "order.created",
@@ -119,13 +126,9 @@ func (s *Store) AcceptOrder(ctx context.Context, key string, request domain.Crea
 			ID:      orderID,
 			Version: 1,
 		},
-		Data: domain.OrderCreatedData{
-			OrderID:  orderID,
-			Currency: request.Currency,
-			Items:    request.Items,
-		},
+		Data: data,
 	}
-	payload, err := json.Marshal(envelope)
+	payload, err := eventcontract.Marshal(envelope)
 	if err != nil {
 		return domain.AcceptedOrder{}, fmt.Errorf("encode order.created event: %w", err)
 	}
