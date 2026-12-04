@@ -17,12 +17,12 @@ func TestKafkaDefaultsAndLeaseValidation(t *testing.T) {
 	if cfg.Topic != "order.lifecycle.v1" || cfg.RelayBatchSize != 50 || cfg.ConsumerPollRecords != 1 {
 		t.Fatalf("unexpected Kafka defaults: %#v", cfg)
 	}
-	values := map[string]string{"ORDERFLOW_RELAY_BATCH_SIZE": "20", "ORDERFLOW_OUTBOX_CLAIM_LEASE": "2m", "ORDERFLOW_KAFKA_BROKERS": "localhost:9092, localhost:9093"}
+	values := map[string]string{"ORDERFLOW_RELAY_BATCH_SIZE": "20", "ORDERFLOW_OUTBOX_CLAIM_LEASE": "3m", "ORDERFLOW_KAFKA_BROKERS": "localhost:9092, localhost:9093"}
 	cfg, err = LoadKafkaFromLookup(func(key string) (string, bool) { v, ok := values[key]; return v, ok })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Brokers) != 2 || cfg.OutboxClaimLease.String() != "2m0s" {
+	if len(cfg.Brokers) != 2 || cfg.OutboxClaimLease.String() != "3m0s" {
 		t.Fatalf("unexpected override: %#v", cfg)
 	}
 }

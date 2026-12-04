@@ -24,7 +24,7 @@ func NewProducer(brokers []string, timeout time.Duration) (*Producer, error) {
 	if len(brokers) == 0 || timeout <= 0 {
 		return nil, errors.New("Kafka brokers and positive publish timeout are required")
 	}
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordDeliveryTimeout(timeout), kgo.MaxBufferedRecords(1000))
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RequiredAcks(kgo.AllISRAcks()), kgo.RecordDeliveryTimeout(timeout), kgo.MaxBufferedRecords(1000), kgo.MaxBufferedBytes(16<<20))
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
@@ -92,7 +92,7 @@ func NewConsumer(brokers []string, topic, group string, pollRecords int) (*Consu
 	if len(brokers) == 0 || topic == "" || group == "" || pollRecords != 1 {
 		return nil, errors.New("brokers, topic, group and single-record polling are required")
 	}
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup(group), kgo.ConsumeTopics(topic), kgo.DisableAutoCommit())
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumerGroup(group), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), kgo.FetchMaxBytes(8<<20), kgo.FetchMaxPartitionBytes(2<<20), kgo.MaxConcurrentFetches(1), kgo.DisableAutoCommit())
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka consumer: %w", err)
 	}
@@ -101,21 +101,35 @@ func NewConsumer(brokers []string, topic, group string, pollRecords int) (*Consu
 
 func (c *Consumer) Run(ctx context.Context, receiver InboxReceiver) error {
 	for ctx.Err() == nil {
-		fetches := c.client.PollRecords(ctx, c.pollRecords)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if errs := fetches.Errors(); len(errs) > 0 {
-			return fmt.Errorf("Kafka fetch error: %v", errs[0])
-		}
-		for _, record := range fetches.Records() {
-			wrapped := Record{Topic: record.Topic, Key: record.Key, Value: record.Value, Offset: record.Offset, Partition: record.Partition}
-			if err := Handle(ctx, c.group, wrapped, receiver, recordCommitter{client: c.client, record: record, timeout: c.commitTimeout}); err != nil {
-				return fmt.Errorf("receive Kafka event at %s/%d/%d: %w", record.Topic, record.Partition, record.Offset, err)
-			}
+		if _, err := c.RunOnce(ctx, receiver); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// RunOnce receives at most one record and returns only after its offset commit succeeds.
+func (c *Consumer) RunOnce(ctx context.Context, receiver InboxReceiver) (bool, error) {
+	if receiver == nil {
+		return false, errors.New("inbox receiver is required")
+	}
+	fetches := c.client.PollRecords(ctx, c.pollRecords)
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if errs := fetches.Errors(); len(errs) > 0 {
+		return false, fmt.Errorf("Kafka fetch error: %v", errs[0])
+	}
+	records := fetches.Records()
+	if len(records) == 0 {
+		return false, nil
+	}
+	record := records[0]
+	wrapped := Record{Topic: record.Topic, Key: record.Key, Value: record.Value, Offset: record.Offset, Partition: record.Partition}
+	if err := Handle(ctx, c.group, wrapped, receiver, recordCommitter{client: c.client, record: record, timeout: c.commitTimeout}); err != nil {
+		return false, fmt.Errorf("receive Kafka event at %s/%d/%d: %w", record.Topic, record.Partition, record.Offset, err)
+	}
+	return true, nil
 }
 
 type recordCommitter struct {

@@ -2,6 +2,7 @@ package eventcontract
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,5 +41,16 @@ func TestRejectsInvalidEvents(t *testing.T) {
 				t.Fatal("expected validation error")
 			}
 		})
+	}
+}
+
+func TestRejectsOversizedEnvelope(t *testing.T) {
+	if _, err := Unmarshal([]byte(strings.Repeat(" ", MaxEventBytes+1))); err == nil {
+		t.Fatal("expected oversized envelope to be rejected before decoding")
+	}
+	event := validEvent()
+	event.Data = json.RawMessage(`{"padding":"` + strings.Repeat("x", MaxEventBytes) + `"}`)
+	if _, err := Marshal(event); err == nil {
+		t.Fatal("expected oversized event data to be rejected")
 	}
 }

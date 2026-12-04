@@ -24,6 +24,7 @@ type KafkaConfig struct {
 	RelayBatchSize      int
 	RelayPollInterval   time.Duration
 	PublishTimeout      time.Duration
+	DBQueryTimeout      time.Duration
 	OutboxClaimLease    time.Duration
 	ConsumerPollRecords int
 }
@@ -58,9 +59,15 @@ func LoadKafkaFromLookup(lookup func(string) (string, bool)) (KafkaConfig, error
 	if err != nil || cfg.PublishTimeout <= 0 {
 		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_KAFKA_PUBLISH_TIMEOUT must be positive")
 	}
-	cfg.OutboxClaimLease, err = durationEnv(lookup, "ORDERFLOW_OUTBOX_CLAIM_LEASE", 5*time.Minute)
-	if err != nil || cfg.OutboxClaimLease/time.Duration(cfg.RelayBatchSize) < cfg.PublishTimeout {
-		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_OUTBOX_CLAIM_LEASE must cover a serial publish batch")
+	cfg.DBQueryTimeout, err = durationEnv(lookup, "ORDERFLOW_DB_QUERY_TIMEOUT", 3*time.Second)
+	if err != nil || cfg.DBQueryTimeout <= 0 {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_DB_QUERY_TIMEOUT must be positive")
+	}
+	cfg.OutboxClaimLease, err = durationEnv(lookup, "ORDERFLOW_OUTBOX_CLAIM_LEASE", 10*time.Minute)
+	maxDuration := time.Duration(1<<63 - 1)
+	perEvent := cfg.PublishTimeout + cfg.DBQueryTimeout
+	if perEvent < cfg.PublishTimeout || perEvent > (maxDuration-cfg.DBQueryTimeout)/time.Duration(cfg.RelayBatchSize) || err != nil || cfg.OutboxClaimLease < perEvent*time.Duration(cfg.RelayBatchSize)+cfg.DBQueryTimeout {
+		return KafkaConfig{}, fmt.Errorf("ORDERFLOW_OUTBOX_CLAIM_LEASE must cover a serial publish and database acknowledgement for the full batch")
 	}
 	cfg.ConsumerPollRecords, err = intEnv(lookup, "ORDERFLOW_KAFKA_CONSUMER_POLL_RECORDS", 1)
 	if err != nil || cfg.ConsumerPollRecords != 1 {

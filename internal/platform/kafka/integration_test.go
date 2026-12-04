@@ -59,4 +59,33 @@ func TestLocalKafkaProducer(t *testing.T) {
 	if err := producer.Publish(ctx, topic, orderID, payload); err != nil {
 		t.Fatal(err)
 	}
+	groupID, err := domain.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := NewConsumer(brokers, topic, "orderflow-kafka-smoke-"+groupID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+	received := make(chan []byte, 1)
+	receiver := receiveFn(func(_ context.Context, _ string, value []byte) (bool, error) {
+		received <- append([]byte(nil), value...)
+		return false, nil
+	})
+	if ok, err := consumer.RunOnce(ctx, receiver); err != nil || !ok {
+		t.Fatalf("consumer RunOnce=(%v,%v)", ok, err)
+	}
+	select {
+	case value := <-received:
+		event, err := eventcontract.Unmarshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.ID != eventID {
+			t.Fatalf("consumed event id=%s, want %s", event.ID, eventID)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for locally produced Kafka event")
+	}
 }

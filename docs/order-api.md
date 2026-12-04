@@ -99,10 +99,10 @@ go test ./...
 go vet ./...
 ```
 
-PostgreSQL integration tests use only `ORDERFLOW_TEST_DATABASE_URL`. It must point to a dedicated loopback PostgreSQL database whose database name includes `test` (for example `orderflow_test`). Tests create and drop a unique schema in that database; they skip when the variable is unset and never substitute an in-memory database. The integration tests apply the migration in that isolated schema and cover concurrent idempotency, outbox persistence, status retrieval, and rollback when outbox insertion fails.
+PostgreSQL integration tests use only `ORDERFLOW_TEST_DATABASE_URL`. The test harness requires exactly `127.0.0.1:5433/orderflow_test`. Tests create and drop only a uniquely named schema in that database; they skip when the variable is unset and never substitute an in-memory database. The integration tests apply migrations in that isolated schema and cover concurrent idempotency, outbox persistence, status retrieval, rollback, claim recovery and inbox concurrency.
 
 ```powershell
-$env:ORDERFLOW_TEST_DATABASE_URL = "postgres://orderflow_test:local-only@127.0.0.1:5432/orderflow_test?sslmode=disable"
+$env:ORDERFLOW_TEST_DATABASE_URL = "postgres://postgres:<local-password>@127.0.0.1:5433/orderflow_test?sslmode=disable"
 go test ./internal/platform/postgres -run TestPostgres -count=1
 ```
 

@@ -16,6 +16,8 @@ import (
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
 
+const MaxEventBytes = 1 << 20
+
 func Marshal(event domain.EventEnvelope) ([]byte, error) {
 	if err := Validate(event); err != nil {
 		return nil, err
@@ -25,11 +27,17 @@ func Marshal(event domain.EventEnvelope) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode event envelope: %w", err)
 	}
+	if len(encoded) > MaxEventBytes {
+		return nil, fmt.Errorf("event envelope exceeds %d bytes", MaxEventBytes)
+	}
 	return encoded, nil
 }
 
 func Unmarshal(encoded []byte) (domain.EventEnvelope, error) {
 	var event domain.EventEnvelope
+	if len(encoded) > MaxEventBytes {
+		return event, fmt.Errorf("event envelope exceeds %d bytes", MaxEventBytes)
+	}
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	if err := decoder.Decode(&event); err != nil {
 		return event, fmt.Errorf("decode event envelope: %w", err)
@@ -60,7 +68,7 @@ func Validate(event domain.EventEnvelope) error {
 		return errors.New("aggregate type, UUID id, and positive version are required")
 	}
 	trimmed := bytes.TrimSpace(event.Data)
-	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+	if len(event.Data) > MaxEventBytes || len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
 		return errors.New("event data must be a JSON object")
 	}
 	if event.Type == "order.created" {

@@ -71,7 +71,7 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int, lease time.Duration)
 				WHERE prior.aggregate_type = e.aggregate_type
 				  AND prior.aggregate_id = e.aggregate_id
 				  AND prior.published_at IS NULL
-				  AND (prior.created_at, prior.id) < (e.created_at, e.id))
+			  AND (prior.aggregate_version, prior.created_at, prior.id) < (e.aggregate_version, e.created_at, e.id))
 			ORDER BY e.created_at, e.id
 			LIMIT $1 FOR UPDATE OF e SKIP LOCKED
 		)
@@ -304,14 +304,32 @@ func (i *Inbox) Retry(ctx context.Context, claim InboxClaim, delay time.Duration
 	if delay < 0 {
 		return errors.New("retry delay cannot be negative")
 	}
-	if err := i.setClaimState(ctx, claim, "RETRY_PENDING", delay, cause); err != nil {
+	if err := i.setClaimState(ctx, claim, delay, cause); err != nil {
 		return err
 	}
 	slog.Warn("inbox event scheduled for retry", "consumer", claim.ConsumerName, "event_id", claim.Event.ID, "aggregate_id", claim.Event.Aggregate.ID, "correlation_id", claim.Event.CorrelationID, "attempt", claim.Attempt, "retry_delay", delay, "error", cause)
 	return nil
 }
 
-func (i *Inbox) setClaimState(ctx context.Context, claim InboxClaim, state string, delay time.Duration, cause error) error {
+// Renew extends a still-live processing lease. The fencing token prevents stale workers from renewing reclaimed work.
+func (i *Inbox) Renew(ctx context.Context, claim InboxClaim, extension time.Duration) (time.Time, error) {
+	ctx, cancel := boundedContext(ctx, i.queryTimeout)
+	defer cancel()
+	if extension <= 0 {
+		return time.Time{}, errors.New("lease extension must be positive")
+	}
+	var expires time.Time
+	err := i.pool.QueryRow(ctx, `UPDATE processed_messages SET lease_expires_at=now()+$4::bigint*interval '1 microsecond',updated_at=now() WHERE consumer_name=$1 AND message_id=$2 AND claim_token=$3 AND status='PROCESSING' AND lease_expires_at>now() RETURNING lease_expires_at`, claim.ConsumerName, claim.MessageID, claim.ClaimToken, durationMicroseconds(extension)).Scan(&expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrClaimLost
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("renew inbox processing lease: %w", err)
+	}
+	return expires.UTC(), nil
+}
+
+func (i *Inbox) setClaimState(ctx context.Context, claim InboxClaim, delay time.Duration, cause error) error {
 	ctx, cancel := boundedContext(ctx, i.queryTimeout)
 	defer cancel()
 	message := ""
@@ -321,7 +339,7 @@ func (i *Inbox) setClaimState(ctx context.Context, claim InboxClaim, state strin
 	if len(message) > 1000 {
 		message = message[:1000]
 	}
-	tag, err := i.pool.Exec(ctx, `UPDATE processed_messages SET status=$4,next_attempt_at=CASE WHEN $4='RETRY_PENDING' THEN now()+$5::bigint * interval '1 microsecond' ELSE NULL END,last_error=NULLIF($6,''),claim_token=NULL,lease_expires_at=NULL,updated_at=now(),completed_at=CASE WHEN $4='FAILED' THEN now() ELSE NULL END WHERE consumer_name=$1 AND message_id=$2 AND claim_token=$3 AND status='PROCESSING' AND lease_expires_at>now()`, claim.ConsumerName, claim.MessageID, claim.ClaimToken, state, durationMicroseconds(delay), message)
+	tag, err := i.pool.Exec(ctx, `UPDATE processed_messages SET status='RETRY_PENDING',next_attempt_at=now()+$4::bigint * interval '1 microsecond',last_error=NULLIF($5::text,''),claim_token=NULL,lease_expires_at=NULL,updated_at=now(),completed_at=NULL WHERE consumer_name=$1 AND message_id=$2 AND claim_token=$3 AND status='PROCESSING' AND lease_expires_at>now()`, claim.ConsumerName, claim.MessageID, claim.ClaimToken, durationMicroseconds(delay), message)
 	if err != nil {
 		return err
 	}

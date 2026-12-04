@@ -41,9 +41,13 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 	r.logger.Info("outbox events claimed", "count", len(events))
 	published := 0
 	for _, item := range events {
+		if ctx.Err() != nil {
+			// The claims expire durably; avoid unbounded release calls during shutdown.
+			return published, nil
+		}
 		event, err := eventcontract.Unmarshal(item.Payload)
-		if err == nil && event.Aggregate.ID != item.AggregateID {
-			err = fmt.Errorf("event aggregate id does not match outbox row")
+		if err == nil && (event.ID != item.ID || event.Aggregate.ID != item.AggregateID) {
+			err = fmt.Errorf("event id or aggregate id does not match outbox row")
 		}
 		if err == nil {
 			publishCtx, cancel := context.WithTimeout(ctx, r.publishTimeout)
@@ -51,6 +55,9 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 			cancel()
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return published, nil
+			}
 			r.logger.Error("outbox publication failed", "event_id", item.ID, "aggregate_id", item.AggregateID, "attempt", item.Attempts, "error", err)
 			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			releaseErr := r.store.ReleaseOutboxClaim(releaseCtx, item.ID, item.ClaimToken, err)

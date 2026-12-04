@@ -44,6 +44,41 @@ func TestPostgresOutboxLeaseRecoveryAndDurableInbox(t *testing.T) {
 	if err := store.MarkOutboxPublished(ctx, outboxID, first[0].ClaimToken, time.Now()); err != postgres.ErrClaimLost {
 		t.Fatalf("stale claim mark err=%v, want ErrClaimLost", err)
 	}
+	for _, key := range []string{"integration-concurrent-a", "integration-concurrent-b"} {
+		hash, err := postgres.RequestHash(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AcceptOrder(ctx, key, request, hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type claimResult struct {
+		events []postgres.ClaimedOutboxEvent
+		err    error
+	}
+	concurrentClaims := make(chan claimResult, 2)
+	var claimWait sync.WaitGroup
+	for n := 0; n < 2; n++ {
+		claimWait.Add(1)
+		go func() {
+			defer claimWait.Done()
+			events, err := store.ClaimOutbox(ctx, 1, time.Minute)
+			concurrentClaims <- claimResult{events, err}
+		}()
+	}
+	claimWait.Wait()
+	close(concurrentClaims)
+	claimedIDs := map[string]bool{}
+	for result := range concurrentClaims {
+		if result.err != nil || len(result.events) != 1 {
+			t.Fatalf("concurrent outbox claim count=%d err=%v", len(result.events), result.err)
+		}
+		if claimedIDs[result.events[0].ID] {
+			t.Fatalf("duplicate concurrent claim for %s", result.events[0].ID)
+		}
+		claimedIDs[result.events[0].ID] = true
+	}
 	event, err := eventcontract.Unmarshal(second[0].Payload)
 	if err != nil {
 		t.Fatal(err)
@@ -84,9 +119,24 @@ func TestPostgresOutboxLeaseRecoveryAndDurableInbox(t *testing.T) {
 	if newRows != 1 {
 		t.Fatalf("concurrent inbox insertions created %d primary receipts, want 1", newRows)
 	}
+	changedBytes := append(append([]byte(nil), raw...), '\n')
+	if _, err := inbox.Receive(ctx, "pricing-worker", changedBytes); !errors.Is(err, postgres.ErrInboxConflict) {
+		t.Fatalf("different bytes for same event ID err=%v, want ErrInboxConflict", err)
+	}
 	claims, err := inbox.Claim(ctx, "pricing-worker", 1, time.Minute)
 	if err != nil || len(claims) != 1 {
 		t.Fatalf("inbox claims=%d err=%v", len(claims), err)
+	}
+	renewedExpiry, err := inbox.Renew(ctx, claims[0], time.Minute)
+	if err != nil || !renewedExpiry.After(claims[0].LeaseExpires) {
+		t.Fatalf("renewed expiry=%v err=%v", renewedExpiry, err)
+	}
+	if err := inbox.Retry(ctx, claims[0], 0, errors.New("transient test failure")); err != nil {
+		t.Fatal(err)
+	}
+	retryClaim, err := inbox.Claim(ctx, "pricing-worker", 1, time.Minute)
+	if err != nil || len(retryClaim) != 1 || retryClaim[0].Attempt != 2 {
+		t.Fatalf("retry claim=%#v err=%v", retryClaim, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE processed_messages SET lease_expires_at=now()-interval '1 second' WHERE consumer_name='pricing-worker' AND message_id=$1`, event.ID); err != nil {
 		t.Fatal(err)
@@ -99,9 +149,27 @@ func TestPostgresOutboxLeaseRecoveryAndDurableInbox(t *testing.T) {
 	if err := inbox.Complete(ctx, claims[0], noOp); !errors.Is(err, postgres.ErrClaimLost) {
 		t.Fatalf("stale inbox completion err=%v, want ErrClaimLost", err)
 	}
+	if _, err := inbox.Renew(ctx, retryClaim[0], time.Minute); !errors.Is(err, postgres.ErrClaimLost) {
+		t.Fatalf("stale inbox renewal err=%v, want ErrClaimLost", err)
+	}
 	forcedFailure := errors.New("forced business transaction failure")
-	if err := inbox.Complete(ctx, reclaimed[0], func(context.Context, pgx.Tx, domain.EventEnvelope) error { return forcedFailure }); !errors.Is(err, forcedFailure) {
+	if _, err := pool.Exec(ctx, `CREATE TABLE test_business_result (message_id UUID PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.Complete(ctx, reclaimed[0], func(ctx context.Context, tx pgx.Tx, event domain.EventEnvelope) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO test_business_result(message_id) VALUES($1)`, event.ID); err != nil {
+			return err
+		}
+		return forcedFailure
+	}); !errors.Is(err, forcedFailure) {
 		t.Fatalf("failed business transaction err=%v, want forced failure", err)
+	}
+	var businessRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM test_business_result WHERE message_id=$1`, event.ID).Scan(&businessRows); err != nil {
+		t.Fatal(err)
+	}
+	if businessRows != 0 {
+		t.Fatalf("business result rows=%d after failed inbox transaction, want 0", businessRows)
 	}
 	if err := inbox.Complete(ctx, reclaimed[0], noOp); err != nil {
 		t.Fatal(err)

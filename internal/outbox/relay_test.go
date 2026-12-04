@@ -11,6 +11,9 @@ import (
 	"github.com/pragathijp/orderflow/internal/platform/postgres"
 )
 
+const relayEventID = "163fc09c-a65d-4eeb-a333-6835bc00abcb"
+const relayEventID2 = "d8115f5f-8f46-4f18-bbde-7f476532bc15"
+
 type fakeStore struct {
 	mu        sync.Mutex
 	pending   []postgres.ClaimedOutboxEvent
@@ -68,7 +71,7 @@ func (p *fakePublisher) Publish(_ context.Context, _, _ string, _ []byte) error 
 func (*fakePublisher) Close() {}
 func TestRelayMarksOnlyAfterBrokerAcknowledgement(t *testing.T) {
 	payload := []byte(`{"id":"163fc09c-a65d-4eeb-a333-6835bc00abcb","type":"order.created","schema_version":1,"occurred_at":"2026-01-02T03:04:05Z","correlation_id":"4328cd35-caa2-4bc1-8b57-065e4c75c9d8","causation_id":null,"aggregate":{"type":"order","id":"3d598f9f-4f7c-42bd-8e69-25302e21f430","version":1},"data":{"order_id":"3d598f9f-4f7c-42bd-8e69-25302e21f430","currency":"USD","items":[{"sku":"SKU-1","quantity":1}]}}`)
-	store := &fakeStore{pending: []postgres.ClaimedOutboxEvent{{ID: "evt", ClaimToken: "claim", AggregateID: "3d598f9f-4f7c-42bd-8e69-25302e21f430", Payload: payload}}}
+	store := &fakeStore{pending: []postgres.ClaimedOutboxEvent{{ID: relayEventID, ClaimToken: "claim", AggregateID: "3d598f9f-4f7c-42bd-8e69-25302e21f430", Payload: payload}}}
 	order := []string{}
 	pub := &fakePublisher{order: &order}
 	r := New(store, pub, "orders", 10, time.Minute, time.Second, slog.New(slog.NewTextHandler(discardWriter{}, nil)))
@@ -92,7 +95,7 @@ func TestRelayReleasesAfterPublishFailure(t *testing.T) {
 	}
 }
 func TestRelayLeavesAmbiguousPublicationRecoverable(t *testing.T) {
-	store := &fakeStore{pending: []postgres.ClaimedOutboxEvent{{ID: "evt", ClaimToken: "claim", AggregateID: "3d598f9f-4f7c-42bd-8e69-25302e21f430", Payload: []byte(`{"id":"163fc09c-a65d-4eeb-a333-6835bc00abcb","type":"order.created","schema_version":1,"occurred_at":"2026-01-02T03:04:05Z","correlation_id":"4328cd35-caa2-4bc1-8b57-065e4c75c9d8","causation_id":null,"aggregate":{"type":"order","id":"3d598f9f-4f7c-42bd-8e69-25302e21f430","version":1},"data":{"order_id":"3d598f9f-4f7c-42bd-8e69-25302e21f430","currency":"USD","items":[{"sku":"SKU-1","quantity":1}]}}`)}}}
+	store := &fakeStore{pending: []postgres.ClaimedOutboxEvent{{ID: relayEventID, ClaimToken: "claim", AggregateID: "3d598f9f-4f7c-42bd-8e69-25302e21f430", Payload: []byte(`{"id":"163fc09c-a65d-4eeb-a333-6835bc00abcb","type":"order.created","schema_version":1,"occurred_at":"2026-01-02T03:04:05Z","correlation_id":"4328cd35-caa2-4bc1-8b57-065e4c75c9d8","causation_id":null,"aggregate":{"type":"order","id":"3d598f9f-4f7c-42bd-8e69-25302e21f430","version":1},"data":{"order_id":"3d598f9f-4f7c-42bd-8e69-25302e21f430","currency":"USD","items":[{"sku":"SKU-1","quantity":1}]}}`)}}}
 	store.markErr = errors.New("database commit response lost")
 	r := New(store, &fakePublisher{}, "orders", 1, time.Minute, time.Second, slog.New(slog.NewTextHandler(discardWriter{}, nil)))
 	if _, err := r.RunOnce(context.Background()); err != nil {
@@ -105,7 +108,7 @@ func TestRelayLeavesAmbiguousPublicationRecoverable(t *testing.T) {
 
 func TestConcurrentRelaysClaimDisjointEvents(t *testing.T) {
 	firstID, secondID := "3d598f9f-4f7c-42bd-8e69-25302e21f430", "c9554e2a-e25c-4ba4-a797-ef12032e201d"
-	store := &fakeStore{pending: []postgres.ClaimedOutboxEvent{{ID: "one", ClaimToken: "a", AggregateID: firstID, Payload: eventPayload(firstID)}, {ID: "two", ClaimToken: "b", AggregateID: secondID, Payload: eventPayload(secondID)}}}
+	store := &fakeStore{pending: []postgres.ClaimedOutboxEvent{{ID: relayEventID, ClaimToken: "a", AggregateID: firstID, Payload: eventPayload(relayEventID, firstID)}, {ID: relayEventID2, ClaimToken: "b", AggregateID: secondID, Payload: eventPayload(relayEventID2, secondID)}}}
 	var publishers [2]*fakePublisher
 	for i := range publishers {
 		publishers[i] = &fakePublisher{}
@@ -134,8 +137,8 @@ func TestConcurrentRelaysClaimDisjointEvents(t *testing.T) {
 	}
 }
 
-func eventPayload(aggregateID string) []byte {
-	return []byte(`{"id":"163fc09c-a65d-4eeb-a333-6835bc00abcb","type":"order.created","schema_version":1,"occurred_at":"2026-01-02T03:04:05Z","correlation_id":"4328cd35-caa2-4bc1-8b57-065e4c75c9d8","causation_id":null,"aggregate":{"type":"order","id":"` + aggregateID + `","version":1},"data":{"order_id":"` + aggregateID + `","currency":"USD","items":[{"sku":"SKU-1","quantity":1}]}}`)
+func eventPayload(eventID, aggregateID string) []byte {
+	return []byte(`{"id":"` + eventID + `","type":"order.created","schema_version":1,"occurred_at":"2026-01-02T03:04:05Z","correlation_id":"4328cd35-caa2-4bc1-8b57-065e4c75c9d8","causation_id":null,"aggregate":{"type":"order","id":"` + aggregateID + `","version":1},"data":{"order_id":"` + aggregateID + `","currency":"USD","items":[{"sku":"SKU-1","quantity":1}]}}`)
 }
 
 type discardWriter struct{}

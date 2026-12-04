@@ -9,6 +9,10 @@ CREATE INDEX outbox_events_claimable_idx
     ON outbox_events (claim_expires_at, created_at, id)
     WHERE published_at IS NULL;
 
+CREATE INDEX outbox_events_aggregate_order_idx
+    ON outbox_events (aggregate_type, aggregate_id, aggregate_version, created_at, id)
+    WHERE published_at IS NULL;
+
 CREATE TABLE processed_messages (
     consumer_name VARCHAR(100) NOT NULL,
     message_id UUID NOT NULL,
@@ -40,6 +44,7 @@ CREATE INDEX processed_messages_claimable_idx
 -- +goose Down
 DROP INDEX processed_messages_claimable_idx;
 DROP TABLE processed_messages;
+DROP INDEX outbox_events_aggregate_order_idx;
 DROP INDEX outbox_events_claimable_idx;
 ALTER TABLE outbox_events
     DROP CONSTRAINT outbox_claim_lease_consistent,

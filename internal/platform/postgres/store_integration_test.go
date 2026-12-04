@@ -138,32 +138,32 @@ func testPostgresStore(t *testing.T) (*pgxpool.Pool, *postgres.Store) {
 	t.Helper()
 	databaseURL := os.Getenv("ORDERFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
-		t.Skip("set ORDERFLOW_TEST_DATABASE_URL to a dedicated local database whose name includes 'test' to run PostgreSQL integration tests")
+		t.Skip("set ORDERFLOW_TEST_DATABASE_URL to the dedicated local 127.0.0.1:5433/orderflow_test database to run PostgreSQL integration tests")
 	}
 	parsedURL, err := url.Parse(databaseURL)
 	if err != nil {
-		t.Fatalf("parse ORDERFLOW_TEST_DATABASE_URL: %v", err)
+		t.Fatal("ORDERFLOW_TEST_DATABASE_URL must be a valid PostgreSQL URL")
 	}
 	host := strings.ToLower(parsedURL.Hostname())
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-		t.Fatalf("ORDERFLOW_TEST_DATABASE_URL must point to loopback PostgreSQL, got host %q", host)
+	if host != "127.0.0.1" || parsedURL.Port() != "5433" {
+		t.Fatalf("ORDERFLOW_TEST_DATABASE_URL must point to 127.0.0.1:5433, got %q:%q", host, parsedURL.Port())
 	}
 	databaseName := strings.ToLower(strings.TrimPrefix(parsedURL.Path, "/"))
-	if !strings.Contains(databaseName, "test") {
-		t.Fatalf("ORDERFLOW_TEST_DATABASE_URL database name %q must include 'test'", databaseName)
+	if databaseName != "orderflow_test" {
+		t.Fatalf("ORDERFLOW_TEST_DATABASE_URL must target the dedicated orderflow_test database, got %q", databaseName)
 	}
 
 	adminConfig, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
-		t.Fatalf("parse test database pool config: %v", err)
+		t.Fatal("ORDERFLOW_TEST_DATABASE_URL contains invalid PostgreSQL connection settings")
 	}
 	adminPool, err := pgxpool.NewWithConfig(context.Background(), adminConfig)
 	if err != nil {
-		t.Fatalf("create test database pool: %v", err)
+		t.Fatal("could not create PostgreSQL test pool")
 	}
 	if err := adminPool.Ping(context.Background()); err != nil {
 		adminPool.Close()
-		t.Fatalf("connect to test database: %v", err)
+		t.Fatal("could not connect to the dedicated PostgreSQL test database")
 	}
 	id, err := domain.NewID()
 	if err != nil {

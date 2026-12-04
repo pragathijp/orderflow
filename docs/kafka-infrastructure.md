@@ -4,7 +4,7 @@ This document describes the implemented infrastructure boundary. It does not cla
 
 ## Event contract
 
-The JSON envelope preserves the fields already written by `order-api`: `id`, `type`, `schema_version`, `occurred_at`, `correlation_id`, `causation_id`, `aggregate`, and `data`. UUID fields use canonical UUID syntax; timestamps use Go's RFC3339Nano JSON representation; aggregate version and schema version are positive, and the supported envelope schema version is currently 1. Unknown envelope fields are tolerated by JSON decoding. `order.created` data is validated for matching order/aggregate IDs, a three-letter uppercase currency, 1–100 bounded SKU lines, and positive quantities. Other event types must carry an object payload and are validated by their future owning contract.
+The JSON envelope preserves the fields already written by `order-api`: `id`, `type`, `schema_version`, `occurred_at`, `correlation_id`, `causation_id`, `aggregate`, and `data`. UUID fields use canonical UUID syntax; timestamps use Go's RFC3339Nano JSON representation; aggregate version and schema version are positive, and the supported envelope schema version is currently 1. Unknown envelope fields are tolerated by JSON decoding. The complete envelope is limited to 1 MiB before decoding; `order.created` data is validated for matching order/aggregate IDs, a three-letter uppercase currency, 1–100 bounded SKU lines, and positive quantities. Other event types must carry an object payload and are validated by their future owning contract.
 
 ```json
 {
@@ -27,13 +27,13 @@ The JSON envelope preserves the fields already written by `order-api`: `id`, `ty
 }
 ```
 
-The relay publishes to the configured topic with the aggregate ID as key. PostgreSQL selects only the earliest unpublished event for an aggregate at a time, preserving per-order order even with concurrent relays. Partition count changes can affect key-to-partition mapping and require an explicit ordering review.
+The relay publishes to the configured topic with the aggregate ID as key. PostgreSQL selects only the lowest aggregate version (then creation time and event ID) among unpublished events for each aggregate, preserving per-order order even with concurrent relays. Partition count changes can affect key-to-partition mapping and require an explicit ordering review.
 
 ## Outbox relay lifecycle
 
 1. In a short PostgreSQL transaction, the relay selects eligible unpublished rows using `FOR UPDATE SKIP LOCKED`, sets a claim token and expiration, and increments the attempt count. An unexpired claim is not eligible.
 2. The transaction commits before Kafka I/O. The bounded relay publishes synchronously with all-in-sync-replica acknowledgement and a stable aggregate key.
-3. Only after Kafka returns success does a conditional update mark the row published and clear its lease. The update requires the same token and an unexpired lease; stale workers cannot acknowledge a reclaimed row.
+3. Only after Kafka returns success does a conditional update mark the row published and clear its lease. The update requires the same token and an unexpired lease; stale workers cannot acknowledge a reclaimed row. The lease budget must cover each serial publish timeout and database acknowledgement timeout across the whole batch.
 4. A publish error conditionally clears the lease and stores a bounded error string. A crash without release is recovered when the lease expires. Polling retries are fixed-interval at this task's scope; retry backoff/jitter belongs to Phase 2.
 
 Kafka may accept an event while the response is lost, or the relay may terminate after broker acknowledgement but before PostgreSQL marks it published. In either case a later lease owner may publish the stable event ID again. This is expected at-least-once behavior. Consumers use the `(consumer_name, message_id)` key and payload hash to detect identical duplicates and reject event-ID reuse with different bytes.
@@ -42,9 +42,11 @@ Kafka may accept an event while the response is lost, or the relay may terminate
 
 The reusable Kafka consumer disables automatic offset commits and polls one record at a time. It validates the envelope and requires the Kafka key to equal the aggregate ID. It inserts a durable `RECEIVED` inbox row (or confirms an identical existing row) in a committed PostgreSQL transaction before synchronously committing that Kafka record's offset. A conflicting payload hash prevents offset commit. If PostgreSQL fails, the record is not committed. If the offset commit response is uncertain, redelivery finds the durable inbox row.
 
-`processed_messages` tracks `RECEIVED`, `PROCESSING`, `RETRY_PENDING`, `COMPLETED`, and `FAILED`. `Claim` uses a short transaction, `SKIP LOCKED`, a token and lease to claim new/due work or reclaim expired processing. `Complete` invokes a database-only callback and marks the inbox complete in the same transaction; future business handlers must write their business result and outgoing outbox records through that callback. `Retry` and `Fail` are conditional on current unexpired ownership. No PostgreSQL transaction may span an external HTTP request. This task provides the durable queue/claim/transaction primitives, not a pricing or inventory worker loop.
+`processed_messages` tracks `RECEIVED`, `PROCESSING`, `RETRY_PENDING`, `COMPLETED`, and `FAILED`. `Claim` uses a short transaction, `SKIP LOCKED`, a token and lease to claim new/due work or reclaim expired processing. `Renew` extends only a still-live lease held by the current token. `Complete` invokes a database-only callback and marks the inbox complete in the same transaction; future business handlers must write their business result and outgoing outbox records through that callback. `Retry` and `Fail` are conditional on current unexpired ownership. No PostgreSQL transaction may span an external HTTP request. This task provides the durable queue/claim/transaction primitives, not a pricing or inventory worker loop.
 
 Because this consumer first durably transfers ownership to PostgreSQL, its Kafka offset can advance while work is still `RECEIVED`/`PROCESSING`: the database recovery scanner is then the owner. Production workers must run a bounded scanner over the inbox and alert on overdue work; they must not treat inbox existence as completion. Inbox retention must exceed the supported broker replay horizon.
+
+The primitives are sufficient for a later scanner to claim `RECEIVED`, due `RETRY_PENDING`, and expired `PROCESSING` rows, renew live claims, and atomically complete/retry/fail them. The scanner itself, worker-level retry/poison policy, lease sizing/renewal cadence, inbox retention/cleanup, stuck-work queries/metrics, and any recovery operator interface are not implemented. Do not describe inbox processing as operational until a worker loop is deployed.
 
 ## Configuration and local use
 
@@ -65,7 +67,7 @@ go run ./cmd/outbox-relay
 | `ORDERFLOW_RELAY_BATCH_SIZE` | `50` | Integer 1–1000. |
 | `ORDERFLOW_RELAY_POLL_INTERVAL` | `1s` | Positive duration. |
 | `ORDERFLOW_KAFKA_PUBLISH_TIMEOUT` | `5s` | Positive delivery deadline. |
-| `ORDERFLOW_OUTBOX_CLAIM_LEASE` | `5m` | Must cover serial batch size × publish timeout. |
+| `ORDERFLOW_OUTBOX_CLAIM_LEASE` | `10m` | Must cover `batch × (publish timeout + DB query timeout) + one DB query timeout` for claim overhead. |
 | `ORDERFLOW_KAFKA_CONSUMER_POLL_RECORDS` | `1` | Currently required to stay at 1, preventing a failed earlier offset from being bypassed by committing a later record. |
 
 Migrations remain an explicit operator action; neither binary migrates on startup. Do not place credentials in broker addresses or log them. TLS/SASL configuration is unresolved because this task targets local unauthenticated Kafka only.
@@ -76,8 +78,57 @@ Run unit tests and vet with `go test ./...` and `go vet ./...`. PostgreSQL integ
 
 - PostgreSQL remains authoritative; the initial `order.created` write stays in the API's existing order transaction.
 - Publication is at least once; a duplicate can cross broker acknowledgement and database marking.
-- The first producer is synchronous and sequential, with bounded buffers and claim batches. Metrics, backoff/jitter, circuit breaking, and backlog admission control remain later resilience/observability work.
+- The producer is synchronous and sequential, with a 16 MiB producer buffer cap and claim batches. Consumer fetches are limited to one in-flight fetch, 8 MiB per broker response, 2 MiB per partition batch, and one returned record; Kafka may still return one oversized batch to make progress. Metrics, backoff/jitter, circuit breaking, and backlog admission control remain later resilience/observability work.
 - Consumer infrastructure persists the Kafka record before offset commit and exposes durable business-processing methods. No business worker is wired in this task.
 - A malformed or unsupported event is not acknowledged and currently stops the consumer loop so a poison record cannot be skipped silently. A durable quarantine/DLQ policy is future work.
 - Stable message IDs and inbox uniqueness prevent repeating already committed database business effects, but cannot make arbitrary external side effects exactly once.
 - The local Kafka topology and its replication/durability properties are unresolved. `AllISRAcks` on a single local broker does not provide broker HA.
+
+## Local Kafka integration setup (manual)
+
+The repository does not include Kafka deployment files. For a disposable local smoke test on Windows with Docker Desktop already running, Apache's official JVM image runs a one-node KRaft broker with its default configuration. The official documentation shows the image and default port mapping; this single node is for local testing and is not highly available ([Apache Kafka Docker quickstart](https://kafka.apache.org/44/getting-started/quickstart/), [Docker image guide](https://kafka.apache.org/44/getting-started/docker/)). These commands are instructions only; they were not run as part of this review.
+
+Start a host-loopback-only broker:
+
+```powershell
+docker run --detach --name orderflow-kafka --publish 127.0.0.1:9092:9092 apache/kafka:4.4.0
+```
+
+Create a unique one-partition test topic and run the actual producer integration test:
+
+```powershell
+$topic = "orderflow-smoke-" + [guid]::NewGuid().ToString("N")
+docker exec orderflow-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic $topic --partitions 1 --replication-factor 1
+$env:ORDERFLOW_KAFKA_TEST_BROKERS = "127.0.0.1:9092"
+$env:ORDERFLOW_KAFKA_TEST_TOPIC = $topic
+go test -v ./internal/platform/kafka -run '^TestLocalKafkaProducer$' -count=1
+```
+
+To inspect one produced record, consume from the dedicated test topic:
+
+```powershell
+docker exec orderflow-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic $topic --from-beginning --max-messages 1 --timeout-ms 10000
+```
+
+Remove only that test topic and stop/remove only the named container when finished:
+
+```powershell
+docker exec orderflow-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic $topic
+Remove-Item Env:ORDERFLOW_KAFKA_TEST_BROKERS,Env:ORDERFLOW_KAFKA_TEST_TOPIC
+docker stop orderflow-kafka
+docker rm orderflow-kafka
+```
+
+The smoke test requires Docker Desktop and image access. Its broker address is restricted to loopback by the test. It publishes a record, consumes it with a fresh group, persists through the inbox test double, and returns only after the manual offset commit succeeds.
+
+## Verification status
+
+| Area | Status |
+|---|---|
+| Source implementation | Present in the repository. |
+| Unit tests | `go test ./...` passed during the 2026-12-04 review. |
+| PostgreSQL integration | Attempted but skipped: `ORDERFLOW_TEST_DATABASE_URL` is unset and `127.0.0.1:5433` is not accepting connections in this environment. The harness permits only the dedicated `orderflow_test` database and creates/drops a unique schema there. |
+| Kafka integration | Attempted but skipped: Kafka test variables are unset and `127.0.0.1:9092` is not accepting connections in this environment. The local smoke test covers producer and consumer offset commit when run against its dedicated topic. |
+| Static checks | `go vet ./...`, `gofmt -l cmd internal`, and `git diff --check` passed. |
+| Race detector | Could not run: MinGW GCC failed with Windows “Illegal System DLL Relocation.” |
+| Business recovery loop | Not implemented; inbox rows are durable but pricing/inventory workers and their scanner are future work. |
