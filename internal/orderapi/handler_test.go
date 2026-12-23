@@ -85,11 +85,11 @@ func TestCreateOrderValidation(t *testing.T) {
 		wantStatus int
 	}{
 		{name: "invalid JSON", body: `{`, key: "key", wantStatus: http.StatusBadRequest},
-		{name: "missing idempotency key", body: `{"currency":"USD","items":[{"sku":"A","quantity":1}]}`, wantStatus: http.StatusBadRequest},
-		{name: "non-positive quantity", body: `{"currency":"USD","items":[{"sku":"A","quantity":0}]}`, key: "key", wantStatus: http.StatusBadRequest},
-		{name: "invalid currency", body: `{"currency":"US","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusBadRequest},
-		{name: "unknown JSON field", body: `{"currency":"USD","items":[{"sku":"A","quantity":1}],"price":1}`, key: "key", wantStatus: http.StatusBadRequest},
-		{name: "extra JSON value", body: `{"currency":"USD","items":[{"sku":"A","quantity":1}]} {}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "missing idempotency key", body: `{"currency":"INR","items":[{"sku":"A","quantity":1}]}`, wantStatus: http.StatusBadRequest},
+		{name: "non-positive quantity", body: `{"currency":"INR","items":[{"sku":"A","quantity":0}]}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "unsupported currency", body: `{"currency":"USD","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "unknown JSON field", body: `{"currency":"INR","items":[{"sku":"A","quantity":1}],"price":1}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "extra JSON value", body: `{"currency":"INR","items":[{"sku":"A","quantity":1}]} {}`, key: "key", wantStatus: http.StatusBadRequest},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -109,7 +109,7 @@ func TestCreateOrderValidation(t *testing.T) {
 func TestCreateOrderIdempotencyAndStatus(t *testing.T) {
 	store := newMemoryStore()
 	handler := NewHandler(store)
-	first := postOrder(handler, "order-1", `{"customer_reference":"cust-7","currency":"usd","items":[{"sku":"SKU-1","quantity":2}]}`)
+	first := postOrder(handler, "order-1", `{"customer_reference":"cust-7","currency":"inr","items":[{"sku":"SKU-1","quantity":2}]}`)
 	if first.Code != http.StatusAccepted {
 		t.Fatalf("first POST status = %d, want 202; body=%s", first.Code, first.Body.String())
 	}
@@ -124,7 +124,7 @@ func TestCreateOrderIdempotencyAndStatus(t *testing.T) {
 		t.Fatalf("Location = %q", got)
 	}
 
-	replay := postOrder(handler, "order-1", `{"customer_reference":"cust-7","currency":"USD","items":[{"sku":"SKU-1","quantity":2}]}`)
+	replay := postOrder(handler, "order-1", `{"customer_reference":"cust-7","currency":"INR","items":[{"sku":"SKU-1","quantity":2}]}`)
 	if replay.Code != http.StatusAccepted {
 		t.Fatalf("replay status = %d, want 202", replay.Code)
 	}
@@ -136,7 +136,7 @@ func TestCreateOrderIdempotencyAndStatus(t *testing.T) {
 		t.Fatalf("replay response = %#v, want original %#v", replayed, accepted)
 	}
 
-	conflict := postOrder(handler, "order-1", `{"customer_reference":"cust-7","currency":"USD","items":[{"sku":"SKU-1","quantity":3}]}`)
+	conflict := postOrder(handler, "order-1", `{"customer_reference":"cust-7","currency":"INR","items":[{"sku":"SKU-1","quantity":3}]}`)
 	if conflict.Code != http.StatusConflict {
 		t.Fatalf("different payload status = %d, want 409", conflict.Code)
 	}
@@ -150,7 +150,7 @@ func TestCreateOrderIdempotencyAndStatus(t *testing.T) {
 	if err := json.Unmarshal(get.Body.Bytes(), &order); err != nil {
 		t.Fatal(err)
 	}
-	if order.ID != accepted.OrderID || order.Currency != "USD" || len(order.Items) != 1 || order.AggregateVersion != 1 {
+	if order.ID != accepted.OrderID || order.Currency != "INR" || len(order.Items) != 1 || order.AggregateVersion != 1 {
 		t.Fatalf("unexpected order response: %#v", order)
 	}
 }
@@ -172,7 +172,7 @@ func TestGetUnknownOrderAndInvalidID(t *testing.T) {
 func TestDatabaseFailureDoesNotAcceptOrder(t *testing.T) {
 	store := newMemoryStore()
 	store.failWith = errors.New("database connection refused")
-	recorder := postOrder(NewHandler(store), "db-failure", `{"currency":"USD","items":[{"sku":"A","quantity":1}]}`)
+	recorder := postOrder(NewHandler(store), "db-failure", `{"currency":"INR","items":[{"sku":"A","quantity":1}]}`)
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", recorder.Code)
 	}
@@ -186,7 +186,7 @@ func TestCreateOrderTooManyLines(t *testing.T) {
 	for i := range items {
 		items[i] = domain.CreateOrderItem{SKU: fmt.Sprintf("sku-%d", i), Quantity: 1}
 	}
-	body, err := json.Marshal(domain.CreateOrder{Currency: "USD", Items: items})
+	body, err := json.Marshal(domain.CreateOrder{Currency: "INR", Items: items})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestCreateOrderTooManyLines(t *testing.T) {
 }
 
 func TestCreateOrderRequestBodyLimit(t *testing.T) {
-	body := `{"currency":"USD","items":[{"sku":"` + strings.Repeat("x", maxRequestBytes) + `","quantity":1}]}`
+	body := `{"currency":"INR","items":[{"sku":"` + strings.Repeat("x", maxRequestBytes) + `","quantity":1}]}`
 	recorder := postOrder(NewHandler(newMemoryStore()), "oversized", body)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", recorder.Code)
@@ -214,7 +214,7 @@ func TestCreateOrderConcurrentSameKey(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			recorder := postOrder(handler, "same-key", `{"currency":"USD","items":[{"sku":"A","quantity":1}]}`)
+			recorder := postOrder(handler, "same-key", `{"currency":"INR","items":[{"sku":"A","quantity":1}]}`)
 			if recorder.Code != http.StatusAccepted {
 				errorsCh <- fmt.Errorf("status %d: %s", recorder.Code, recorder.Body.String())
 				return

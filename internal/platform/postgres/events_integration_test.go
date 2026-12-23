@@ -17,7 +17,7 @@ import (
 func TestPostgresOutboxLeaseRecoveryAndDurableInbox(t *testing.T) {
 	pool, store := testPostgresStore(t)
 	ctx := context.Background()
-	request := domain.CreateOrder{Currency: "USD", Items: []domain.CreateOrderItem{{SKU: "SKU-RECOVERY", Quantity: 1}}}
+	request := domain.CreateOrder{Currency: "INR", Items: []domain.CreateOrderItem{{SKU: "SKU-RECOVERY", Quantity: 1}}}
 	hash, err := postgres.RequestHash(request)
 	if err != nil {
 		t.Fatal(err)
@@ -180,5 +180,55 @@ func TestPostgresOutboxLeaseRecoveryAndDurableInbox(t *testing.T) {
 	}
 	if status != "COMPLETED" {
 		t.Fatalf("inbox status=%q", status)
+	}
+}
+
+func TestPostgresInboxRejectsInvalidClaimIdentityWithoutMutation(t *testing.T) {
+	pool, inbox, _, claim := newPricingClaim(t, "SKU-CLAIM-IDENTITY-OPERATIONS")
+	ctx := context.Background()
+	invalidClaims := []struct {
+		name   string
+		change func(*postgres.InboxClaim)
+	}{
+		{"empty message ID", func(claim *postgres.InboxClaim) { claim.MessageID = "" }},
+		{"empty event ID", func(claim *postgres.InboxClaim) { claim.Event.ID = "" }},
+		{"mismatched message and event IDs", func(claim *postgres.InboxClaim) { claim.Event.ID = "00000000-0000-0000-0000-000000000001" }},
+		{"empty consumer name", func(claim *postgres.InboxClaim) { claim.ConsumerName = "" }},
+		{"empty claim token", func(claim *postgres.InboxClaim) { claim.ClaimToken = "" }},
+	}
+	for _, test := range invalidClaims {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := claim
+			test.change(&invalid)
+			var callbackRan bool
+			callback := func(context.Context, pgx.Tx, domain.EventEnvelope) error {
+				callbackRan = true
+				return nil
+			}
+			if err := inbox.Complete(ctx, invalid, callback); !errors.Is(err, postgres.ErrClaimLost) {
+				t.Fatalf("Complete error=%v, want ErrClaimLost", err)
+			}
+			if callbackRan {
+				t.Fatal("Complete business callback ran for invalid claim")
+			}
+			if err := inbox.Fail(ctx, invalid, errors.New("permanent failure"), callback); !errors.Is(err, postgres.ErrClaimLost) {
+				t.Fatalf("Fail error=%v, want ErrClaimLost", err)
+			}
+			if callbackRan {
+				t.Fatal("Fail business callback ran for invalid claim")
+			}
+			if _, err := inbox.Renew(ctx, invalid, time.Minute); !errors.Is(err, postgres.ErrClaimLost) {
+				t.Fatalf("Renew error=%v, want ErrClaimLost", err)
+			}
+
+			var status, token string
+			var lease time.Time
+			if err := pool.QueryRow(ctx, `SELECT status,claim_token::text,lease_expires_at FROM processed_messages WHERE consumer_name=$1 AND message_id=$2`, claim.ConsumerName, claim.MessageID).Scan(&status, &token, &lease); err != nil {
+				t.Fatal(err)
+			}
+			if status != "PROCESSING" || token != claim.ClaimToken || !lease.Equal(claim.LeaseExpires) {
+				t.Fatalf("invalid claim mutated durable inbox state: status=%s token=%s lease=%s; original token=%s lease=%s", status, token, lease, claim.ClaimToken, claim.LeaseExpires)
+			}
+		})
 	}
 }

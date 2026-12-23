@@ -96,6 +96,24 @@ func Validate(event domain.EventEnvelope) error {
 			}
 		}
 	}
+	if event.Type == domain.EventPricingCompleted {
+		var data domain.PricingCompletedData
+		if err := json.Unmarshal(trimmed, &data); err != nil {
+			return fmt.Errorf("decode pricing.completed data: %w", err)
+		}
+		if !validUUID(data.OrderID) || data.OrderID != event.Aggregate.ID || !validUUID(data.PricingResultID) || data.Currency != "INR" || data.TotalPaise <= 0 {
+			return errors.New("pricing.completed requires matching order id, pricing result UUID, INR and positive total_paise")
+		}
+	}
+	if event.Type == domain.EventPricingFailed {
+		var data domain.PricingFailedData
+		if err := json.Unmarshal(trimmed, &data); err != nil {
+			return fmt.Errorf("decode pricing.failed data: %w", err)
+		}
+		if !validUUID(data.OrderID) || data.OrderID != event.Aggregate.ID || strings.TrimSpace(data.FailureCode) == "" || len(data.FailureCode) > 100 || data.AttemptCount < 0 {
+			return errors.New("pricing.failed requires matching order id, bounded failure_code and nonnegative attempt_count")
+		}
+	}
 	return nil
 }
 

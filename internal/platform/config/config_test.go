@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestLoadRequiresDatabaseURL(t *testing.T) {
 	_, err := LoadFromLookup(func(string) (string, bool) { return "", false })
@@ -77,5 +80,92 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 				t.Fatal("expected invalid configuration to fail")
 			}
 		})
+	}
+}
+
+func TestMockAPIDefaultsAndOverrides(t *testing.T) {
+	cfg, err := LoadMockAPIFromLookup(func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTPAddress != ":8081" || cfg.CatalogPath != "config/pricing-catalog.example.json" || cfg.MaxRequestBytes != 1<<20 || cfg.ShutdownTimeout.String() != "10s" {
+		t.Fatalf("unexpected mock API defaults: %#v", cfg)
+	}
+	values := map[string]string{
+		"ORDERFLOW_MOCK_API_ADDRESS": ":9091", "ORDERFLOW_PRICING_CATALOG_PATH": "./prices.json",
+		"ORDERFLOW_MOCK_API_MAX_REQUEST_BYTES": "2048", "ORDERFLOW_MOCK_API_READ_TIMEOUT": "2s",
+		"ORDERFLOW_MOCK_API_WRITE_TIMEOUT": "3s", "ORDERFLOW_MOCK_API_IDLE_TIMEOUT": "4s",
+		"ORDERFLOW_MOCK_API_SHUTDOWN_TIMEOUT": "5s",
+	}
+	cfg, err = LoadMockAPIFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTPAddress != ":9091" || cfg.CatalogPath != "./prices.json" || cfg.MaxRequestBytes != 2048 || cfg.ReadTimeout.String() != "2s" || cfg.ShutdownTimeout.String() != "5s" {
+		t.Fatalf("unexpected mock API overrides: %#v", cfg)
+	}
+}
+
+func TestMockAPIRejectsInvalidConfiguration(t *testing.T) {
+	for _, values := range []map[string]string{
+		{"ORDERFLOW_MOCK_API_ADDRESS": "localhost"},
+		{"ORDERFLOW_MOCK_API_ADDRESS": ":70000"},
+		{"ORDERFLOW_MOCK_API_MAX_REQUEST_BYTES": "0"},
+		{"ORDERFLOW_MOCK_API_MAX_REQUEST_BYTES": "9000000"},
+		{"ORDERFLOW_MOCK_API_READ_TIMEOUT": "0s"},
+		{"ORDERFLOW_MOCK_API_WRITE_TIMEOUT": "invalid"},
+		{"ORDERFLOW_MOCK_API_IDLE_TIMEOUT": "-1s"},
+		{"ORDERFLOW_MOCK_API_SHUTDOWN_TIMEOUT": "0s"},
+	} {
+		if _, err := LoadMockAPIFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok }); err == nil {
+			t.Fatalf("expected invalid mock API config to fail: %#v", values)
+		}
+	}
+}
+
+func TestPricingAPIDefaultsAndOverrides(t *testing.T) {
+	cfg, err := LoadPricingAPIFromLookup(func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BaseURL != "http://127.0.0.1:8081" || cfg.HTTPTimeout != 5*time.Second || cfg.MaxResponseBytes != 1<<20 {
+		t.Fatalf("unexpected pricing API defaults: %#v", cfg)
+	}
+	values := map[string]string{
+		"ORDERFLOW_PRICING_API_BASE_URL":           "https://pricing.internal:9443",
+		"ORDERFLOW_PRICING_API_HTTP_TIMEOUT":       "12s",
+		"ORDERFLOW_PRICING_API_MAX_RESPONSE_BYTES": "32768",
+	}
+	cfg, err = LoadPricingAPIFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BaseURL != values["ORDERFLOW_PRICING_API_BASE_URL"] || cfg.HTTPTimeout != 12*time.Second || cfg.MaxResponseBytes != 32768 {
+		t.Fatalf("unexpected pricing API overrides: %#v", cfg)
+	}
+}
+
+func TestPricingAPIRejectsInvalidConfiguration(t *testing.T) {
+	for _, values := range []map[string]string{
+		{"ORDERFLOW_PRICING_API_BASE_URL": "ftp://pricing.local"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http:///v1/quotes"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http://:8081"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http://user:secret@pricing.local"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http://pricing.local/path"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http://pricing.local:65536"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http://pricing.local?token=x"},
+		{"ORDERFLOW_PRICING_API_BASE_URL": "http://pricing.local#fragment"},
+		{"ORDERFLOW_PRICING_API_HTTP_TIMEOUT": "0s"},
+		{"ORDERFLOW_PRICING_API_HTTP_TIMEOUT": "1ns"},
+		{"ORDERFLOW_PRICING_API_HTTP_TIMEOUT": "-1s"},
+		{"ORDERFLOW_PRICING_API_HTTP_TIMEOUT": "3m"},
+		{"ORDERFLOW_PRICING_API_HTTP_TIMEOUT": "soon"},
+		{"ORDERFLOW_PRICING_API_MAX_RESPONSE_BYTES": "1023"},
+		{"ORDERFLOW_PRICING_API_MAX_RESPONSE_BYTES": "8388609"},
+		{"ORDERFLOW_PRICING_API_MAX_RESPONSE_BYTES": "large"},
+	} {
+		if _, err := LoadPricingAPIFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok }); err == nil {
+			t.Fatalf("expected invalid pricing API config to fail: %#v", values)
+		}
 	}
 }

@@ -54,3 +54,23 @@ func TestRejectsOversizedEnvelope(t *testing.T) {
 		t.Fatal("expected oversized event data to be rejected")
 	}
 }
+
+func TestPricingEventContracts(t *testing.T) {
+	base := validEvent()
+	base.Aggregate.Version = 3
+	base.Type = domain.EventPricingCompleted
+	data, _ := json.Marshal(domain.PricingCompletedData{OrderID: orderID, PricingResultID: "57afcf98-7c9e-4b09-b1d0-0f5b587344ae", Currency: "INR", TotalPaise: 2500})
+	base.Data = data
+	if err := Validate(base); err != nil {
+		t.Fatalf("valid pricing.completed rejected: %v", err)
+	}
+	base.Type = domain.EventPricingFailed
+	base.Data, _ = json.Marshal(domain.PricingFailedData{OrderID: orderID, FailureCode: "unknown_sku", Retryable: false, AttemptCount: 1})
+	if err := Validate(base); err != nil {
+		t.Fatalf("valid pricing.failed rejected: %v", err)
+	}
+	base.Data = json.RawMessage(`{"order_id":"` + orderID + `","failure_code":"","retryable":false,"attempt_count":-1}`)
+	if err := Validate(base); err == nil {
+		t.Fatal("invalid pricing.failed accepted")
+	}
+}

@@ -12,6 +12,11 @@ type OrderState string
 
 const OrderStatePending OrderState = "PENDING"
 
+const (
+	EventPricingCompleted = "pricing.completed"
+	EventPricingFailed    = "pricing.failed"
+)
+
 type CreateOrderItem struct {
 	SKU      string `json:"sku"`
 	Quantity int64  `json:"quantity"`
@@ -66,6 +71,23 @@ type OrderCreatedData struct {
 	OrderID  string            `json:"order_id"`
 	Currency string            `json:"currency"`
 	Items    []CreateOrderItem `json:"items"`
+}
+
+// PricingCompletedData is the durable reference to a persisted quote snapshot.
+type PricingCompletedData struct {
+	OrderID         string `json:"order_id"`
+	PricingResultID string `json:"pricing_result_id"`
+	Currency        string `json:"currency"`
+	TotalPaise      int64  `json:"total_paise"`
+}
+
+// PricingFailedData describes terminal pricing failure; attempt_count is the
+// number of actual HTTP request dispatches, not inbox claims.
+type PricingFailedData struct {
+	OrderID      string `json:"order_id"`
+	FailureCode  string `json:"failure_code"`
+	Retryable    bool   `json:"retryable"`
+	AttemptCount int    `json:"attempt_count"`
 }
 
 // NewID returns a cryptographically random UUID v4 without a third-party UUID dependency.

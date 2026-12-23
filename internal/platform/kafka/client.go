@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/pragathijp/orderflow/internal/domain"
 	"github.com/pragathijp/orderflow/internal/eventcontract"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -59,26 +60,70 @@ type Record struct {
 type InboxReceiver interface {
 	Receive(context.Context, string, []byte) (duplicate bool, err error)
 }
+type QuarantineWriter interface {
+	Store(context.Context, string, string, int32, int64, []byte, []byte, string, string) (duplicate bool, err error)
+}
 type OffsetCommitter interface {
 	Commit(context.Context, Record) error
 }
 
 // Handle persists an inbox record before committing the broker offset.
-func Handle(ctx context.Context, consumer string, record Record, inbox InboxReceiver, committer OffsetCommitter) error {
+func Handle(ctx context.Context, consumer string, record Record, inbox InboxReceiver, committer OffsetCommitter, quarantine ...QuarantineWriter) error {
 	if inbox == nil || committer == nil {
 		return errors.New("inbox and offset committer are required")
 	}
+	if len(quarantine) > 1 {
+		return errors.New("at most one quarantine writer may be supplied")
+	}
+	var quarantineWriter QuarantineWriter
+	if len(quarantine) == 1 {
+		quarantineWriter = quarantine[0]
+	}
 	event, err := eventcontract.Unmarshal(record.Value)
 	if err != nil {
-		return err
+		return quarantineAndCommit(ctx, consumer, record, "malformed_event", "event envelope failed validation", quarantineWriter, committer)
 	}
 	if string(record.Key) != event.Aggregate.ID {
-		return errors.New("Kafka key must match event aggregate id")
+		return quarantineAndCommit(ctx, consumer, record, "kafka_key_mismatch", "Kafka key does not match aggregate id", quarantineWriter, committer)
+	}
+	if !supportedInboxEvent(event.Type) {
+		return quarantineAndCommit(ctx, consumer, record, "unsupported_event_type", "event type is not supported by this consumer", quarantineWriter, committer)
 	}
 	if _, err := inbox.Receive(ctx, consumer, record.Value); err != nil {
+		var conflict InboxConflict
+		if errors.As(err, &conflict) && conflict.InboxConflict() {
+			return quarantineAndCommit(ctx, consumer, record, "inbox_event_id_conflict", "event id was already received with different bytes", quarantineWriter, committer)
+		}
 		return err
 	}
 	return committer.Commit(ctx, record)
+}
+
+type InboxConflict interface {
+	error
+	InboxConflict() bool
+}
+
+func quarantineAndCommit(ctx context.Context, consumer string, record Record, reasonCode, reasonDetail string, quarantine QuarantineWriter, committer OffsetCommitter) error {
+	if quarantine == nil {
+		return errors.New("quarantine writer is required to acknowledge malformed or unsupported Kafka records")
+	}
+	if _, err := quarantine.Store(ctx, consumer, record.Topic, record.Partition, record.Offset, record.Key, record.Value, reasonCode, reasonDetail); err != nil {
+		return fmt.Errorf("persist Kafka quarantine record at %s/%d/%d: %w", record.Topic, record.Partition, record.Offset, err)
+	}
+	if err := committer.Commit(ctx, record); err != nil {
+		return fmt.Errorf("commit quarantined Kafka record at %s/%d/%d: %w", record.Topic, record.Partition, record.Offset, err)
+	}
+	return nil
+}
+
+func supportedInboxEvent(eventType string) bool {
+	switch eventType {
+	case "order.created", domain.EventPricingCompleted, domain.EventPricingFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 type Consumer struct {
@@ -99,9 +144,9 @@ func NewConsumer(brokers []string, topic, group string, pollRecords int) (*Consu
 	return &Consumer{client: client, group: group, topic: topic, pollRecords: pollRecords, commitTimeout: 5 * time.Second}, nil
 }
 
-func (c *Consumer) Run(ctx context.Context, receiver InboxReceiver) error {
+func (c *Consumer) Run(ctx context.Context, receiver InboxReceiver, quarantine ...QuarantineWriter) error {
 	for ctx.Err() == nil {
-		if _, err := c.RunOnce(ctx, receiver); err != nil {
+		if _, err := c.RunOnce(ctx, receiver, quarantine...); err != nil {
 			return err
 		}
 	}
@@ -109,7 +154,7 @@ func (c *Consumer) Run(ctx context.Context, receiver InboxReceiver) error {
 }
 
 // RunOnce receives at most one record and returns only after its offset commit succeeds.
-func (c *Consumer) RunOnce(ctx context.Context, receiver InboxReceiver) (bool, error) {
+func (c *Consumer) RunOnce(ctx context.Context, receiver InboxReceiver, quarantine ...QuarantineWriter) (bool, error) {
 	if receiver == nil {
 		return false, errors.New("inbox receiver is required")
 	}
@@ -126,7 +171,7 @@ func (c *Consumer) RunOnce(ctx context.Context, receiver InboxReceiver) (bool, e
 	}
 	record := records[0]
 	wrapped := Record{Topic: record.Topic, Key: record.Key, Value: record.Value, Offset: record.Offset, Partition: record.Partition}
-	if err := Handle(ctx, c.group, wrapped, receiver, recordCommitter{client: c.client, record: record, timeout: c.commitTimeout}); err != nil {
+	if err := Handle(ctx, c.group, wrapped, receiver, recordCommitter{client: c.client, record: record, timeout: c.commitTimeout}, quarantine...); err != nil {
 		return false, fmt.Errorf("receive Kafka event at %s/%d/%d: %w", record.Topic, record.Partition, record.Offset, err)
 	}
 	return true, nil

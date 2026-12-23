@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +30,7 @@ func TestPostgresConcurrentIdempotencyAndOutbox(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			recorder := integrationPost(handler, "integration-same-key", `{"currency":"USD","items":[{"sku":"SKU-1","quantity":2}]}`)
+			recorder := integrationPost(handler, "integration-same-key", `{"currency":"INR","items":[{"sku":"SKU-1","quantity":2}]}`)
 			if recorder.Code != http.StatusAccepted {
 				errorsCh <- fmt.Errorf("POST status = %d: %s", recorder.Code, recorder.Body.String())
 				return
@@ -90,7 +89,7 @@ func TestPostgresConcurrentIdempotencyAndOutbox(t *testing.T) {
 		t.Fatalf("unexpected outbox event type=%q schema=%d aggregate_version=%d order_id=%q", eventType, schemaVersion, aggregateVersion, eventOrderID)
 	}
 
-	conflict := integrationPost(handler, "integration-same-key", `{"currency":"USD","items":[{"sku":"SKU-1","quantity":5}]}`)
+	conflict := integrationPost(handler, "integration-same-key", `{"currency":"INR","items":[{"sku":"SKU-1","quantity":5}]}`)
 	if conflict.Code != http.StatusConflict {
 		t.Fatalf("different payload status=%d, want 409", conflict.Code)
 	}
@@ -114,7 +113,7 @@ func TestPostgresRollsBackWhenOutboxInsertFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recorder := integrationPost(orderapi.NewHandler(store), "rollback-key", `{"currency":"USD","items":[{"sku":"SKU-ROLLBACK","quantity":1}]}`)
+	recorder := integrationPost(orderapi.NewHandler(store), "rollback-key", `{"currency":"INR","items":[{"sku":"SKU-ROLLBACK","quantity":1}]}`)
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST status=%d, want 503; body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -138,19 +137,10 @@ func testPostgresStore(t *testing.T) (*pgxpool.Pool, *postgres.Store) {
 	t.Helper()
 	databaseURL := os.Getenv("ORDERFLOW_TEST_DATABASE_URL")
 	if databaseURL == "" {
-		t.Skip("set ORDERFLOW_TEST_DATABASE_URL to the dedicated local 127.0.0.1:5433/orderflow_test database to run PostgreSQL integration tests")
+		t.Skip("set ORDERFLOW_TEST_DATABASE_URL to the dedicated local 127.0.0.1:5434/orderflow_test database to run PostgreSQL integration tests")
 	}
-	parsedURL, err := url.Parse(databaseURL)
-	if err != nil {
-		t.Fatal("ORDERFLOW_TEST_DATABASE_URL must be a valid PostgreSQL URL")
-	}
-	host := strings.ToLower(parsedURL.Hostname())
-	if host != "127.0.0.1" || parsedURL.Port() != "5433" {
-		t.Fatalf("ORDERFLOW_TEST_DATABASE_URL must point to 127.0.0.1:5433, got %q:%q", host, parsedURL.Port())
-	}
-	databaseName := strings.ToLower(strings.TrimPrefix(parsedURL.Path, "/"))
-	if databaseName != "orderflow_test" {
-		t.Fatalf("ORDERFLOW_TEST_DATABASE_URL must target the dedicated orderflow_test database, got %q", databaseName)
+	if err := validateTestDatabaseURL(databaseURL); err != nil {
+		t.Fatal(err)
 	}
 
 	adminConfig, err := pgxpool.ParseConfig(databaseURL)

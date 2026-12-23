@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -27,6 +28,93 @@ type KafkaConfig struct {
 	DBQueryTimeout      time.Duration
 	OutboxClaimLease    time.Duration
 	ConsumerPollRecords int
+}
+
+// MockAPIConfig contains only the local mock pricing API's operational settings.
+type MockAPIConfig struct {
+	HTTPAddress     string
+	CatalogPath     string
+	MaxRequestBytes int64
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	IdleTimeout     time.Duration
+	ShutdownTimeout time.Duration
+}
+
+// PricingAPIConfig contains the bounded HTTP settings used by pricing clients.
+type PricingAPIConfig struct {
+	BaseURL          string
+	HTTPTimeout      time.Duration
+	MaxResponseBytes int64
+}
+
+func LoadPricingAPI() (PricingAPIConfig, error) {
+	return LoadPricingAPIFromLookup(os.LookupEnv)
+}
+
+func LoadPricingAPIFromLookup(lookup func(string) (string, bool)) (PricingAPIConfig, error) {
+	cfg := PricingAPIConfig{
+		BaseURL: lookupString(lookup, "ORDERFLOW_PRICING_API_BASE_URL", "http://127.0.0.1:8081"),
+	}
+	parsed, err := url.Parse(cfg.BaseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return PricingAPIConfig{}, fmt.Errorf("ORDERFLOW_PRICING_API_BASE_URL must be an HTTP(S) origin without credentials, query, fragment, or path")
+	}
+	if port := parsed.Port(); port != "" {
+		portNumber, portErr := strconv.Atoi(port)
+		if portErr != nil || portNumber < 1 || portNumber > 65535 {
+			return PricingAPIConfig{}, fmt.Errorf("ORDERFLOW_PRICING_API_BASE_URL must contain a valid port")
+		}
+	}
+	cfg.HTTPTimeout, err = durationEnv(lookup, "ORDERFLOW_PRICING_API_HTTP_TIMEOUT", 5*time.Second)
+	if err != nil || cfg.HTTPTimeout < 10*time.Millisecond || cfg.HTTPTimeout > 2*time.Minute {
+		return PricingAPIConfig{}, fmt.Errorf("ORDERFLOW_PRICING_API_HTTP_TIMEOUT must be from 10ms to 2m")
+	}
+	cfg.MaxResponseBytes, err = int64Env(lookup, "ORDERFLOW_PRICING_API_MAX_RESPONSE_BYTES", 1<<20)
+	if err != nil || cfg.MaxResponseBytes < 1<<10 || cfg.MaxResponseBytes > 8<<20 {
+		return PricingAPIConfig{}, fmt.Errorf("ORDERFLOW_PRICING_API_MAX_RESPONSE_BYTES must be from 1024 to 8388608")
+	}
+	return cfg, nil
+}
+
+func LoadMockAPI() (MockAPIConfig, error) { return LoadMockAPIFromLookup(os.LookupEnv) }
+
+func LoadMockAPIFromLookup(lookup func(string) (string, bool)) (MockAPIConfig, error) {
+	var cfg MockAPIConfig
+	cfg.HTTPAddress = lookupString(lookup, "ORDERFLOW_MOCK_API_ADDRESS", ":8081")
+	if strings.TrimSpace(cfg.HTTPAddress) == "" {
+		return MockAPIConfig{}, fmt.Errorf("ORDERFLOW_MOCK_API_ADDRESS must not be empty")
+	}
+	if _, port, err := net.SplitHostPort(cfg.HTTPAddress); err != nil {
+		return MockAPIConfig{}, fmt.Errorf("ORDERFLOW_MOCK_API_ADDRESS must be host:port or :port")
+	} else if portNumber, err := strconv.Atoi(port); err != nil || portNumber < 1 || portNumber > 65535 {
+		return MockAPIConfig{}, fmt.Errorf("ORDERFLOW_MOCK_API_ADDRESS must contain a port from 1 to 65535")
+	}
+	cfg.CatalogPath = lookupString(lookup, "ORDERFLOW_PRICING_CATALOG_PATH", "config/pricing-catalog.example.json")
+	if strings.TrimSpace(cfg.CatalogPath) == "" {
+		return MockAPIConfig{}, fmt.Errorf("ORDERFLOW_PRICING_CATALOG_PATH must not be empty")
+	}
+	var err error
+	cfg.MaxRequestBytes, err = int64Env(lookup, "ORDERFLOW_MOCK_API_MAX_REQUEST_BYTES", 1<<20)
+	if err != nil || cfg.MaxRequestBytes < 1 || cfg.MaxRequestBytes > 8<<20 {
+		return MockAPIConfig{}, fmt.Errorf("ORDERFLOW_MOCK_API_MAX_REQUEST_BYTES must be from 1 to 8388608")
+	}
+	for _, setting := range []struct {
+		key      string
+		fallback time.Duration
+		target   *time.Duration
+	}{
+		{"ORDERFLOW_MOCK_API_READ_TIMEOUT", 5 * time.Second, &cfg.ReadTimeout},
+		{"ORDERFLOW_MOCK_API_WRITE_TIMEOUT", 10 * time.Second, &cfg.WriteTimeout},
+		{"ORDERFLOW_MOCK_API_IDLE_TIMEOUT", 60 * time.Second, &cfg.IdleTimeout},
+		{"ORDERFLOW_MOCK_API_SHUTDOWN_TIMEOUT", 10 * time.Second, &cfg.ShutdownTimeout},
+	} {
+		*setting.target, err = durationEnv(lookup, setting.key, setting.fallback)
+		if err != nil || *setting.target <= 0 {
+			return MockAPIConfig{}, fmt.Errorf("%s must be a positive duration", setting.key)
+		}
+	}
+	return cfg, nil
 }
 
 func LoadKafka() (KafkaConfig, error) { return LoadKafkaFromLookup(os.LookupEnv) }
@@ -127,6 +215,14 @@ func intEnv(lookup func(string) (string, bool), key string, fallback int) (int, 
 		return fallback, nil
 	}
 	return strconv.Atoi(value)
+}
+
+func int64Env(lookup func(string) (string, bool), key string, fallback int64) (int64, error) {
+	value, ok := lookup(key)
+	if !ok || value == "" {
+		return fallback, nil
+	}
+	return strconv.ParseInt(value, 10, 64)
 }
 
 func durationEnv(lookup func(string) (string, bool), key string, fallback time.Duration) (time.Duration, error) {

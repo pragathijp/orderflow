@@ -127,7 +127,7 @@ The smoke test requires Docker Desktop and image access. Its broker address is r
 |---|---|
 | Source implementation | Present in the repository. |
 | Unit tests | `go test ./...` passed during the 2026-12-04 review. |
-| PostgreSQL integration | Attempted but skipped: `ORDERFLOW_TEST_DATABASE_URL` is unset and `127.0.0.1:5433` is not accepting connections in this environment. The harness permits only the dedicated `orderflow_test` database and creates/drops a unique schema there. |
+| PostgreSQL integration | Historical 2026-12-04 attempt was skipped: `ORDERFLOW_TEST_DATABASE_URL` was unset and `127.0.0.1:5433` was not accepting connections in that environment. That port predates the current dedicated `127.0.0.1:5434/orderflow_test` configuration. The harness creates/drops a unique schema in the dedicated database. |
 | Kafka integration | Attempted but skipped: Kafka test variables are unset and `127.0.0.1:9092` is not accepting connections in this environment. The local smoke test covers producer and consumer offset commit when run against its dedicated topic. |
 | Static checks | `go vet ./...`, `gofmt -l cmd internal`, and `git diff --check` passed. |
 | Race detector | Could not run: MinGW GCC failed with Windows “Illegal System DLL Relocation.” |

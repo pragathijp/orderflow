@@ -21,6 +21,18 @@ var (
 	ErrInboxConflict = errors.New("event id was received with different payload bytes")
 )
 
+type inboxConflictMarker interface {
+	InboxConflict() bool
+}
+
+type inboxConflict struct{}
+
+func (inboxConflict) Error() string        { return ErrInboxConflict.Error() }
+func (inboxConflict) InboxConflict() bool  { return true }
+func (inboxConflict) Is(target error) bool { return target == ErrInboxConflict }
+
+var errInboxConflictMarker error = inboxConflict{}
+
 type ClaimedOutboxEvent struct {
 	ID, ClaimToken, AggregateID string
 	Payload                     []byte
@@ -172,7 +184,7 @@ func (i *Inbox) Receive(ctx context.Context, consumer string, raw []byte) (bool,
 			return false, fmt.Errorf("read duplicate inbox event: %w", err)
 		}
 		if !equalBytes(existing, hash[:]) {
-			return false, ErrInboxConflict
+			return false, errInboxConflictMarker
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -259,6 +271,9 @@ func (i *Inbox) Fail(ctx context.Context, claim InboxClaim, cause error, busines
 }
 
 func (i *Inbox) finish(ctx context.Context, claim InboxClaim, finalState string, cause error, business func(context.Context, pgx.Tx, domain.EventEnvelope) error) error {
+	if err := validateClaimIdentity(claim); err != nil {
+		return err
+	}
 	ctx, cancel := boundedContext(ctx, i.queryTimeout)
 	defer cancel()
 	tx, err := i.pool.BeginTx(ctx, pgx.TxOptions{})
@@ -301,18 +316,78 @@ func (i *Inbox) finish(ctx context.Context, claim InboxClaim, finalState string,
 }
 
 func (i *Inbox) Retry(ctx context.Context, claim InboxClaim, delay time.Duration, cause error) error {
+	return i.RetryWith(ctx, claim, delay, cause, nil)
+}
+
+// RetryWith atomically records retry scheduling and optional business bookkeeping.
+// The callback runs only after the live claim has been locked and validated.
+func (i *Inbox) RetryWith(ctx context.Context, claim InboxClaim, delay time.Duration, cause error, business func(context.Context, pgx.Tx) error) error {
 	if delay < 0 {
 		return errors.New("retry delay cannot be negative")
 	}
-	if err := i.setClaimState(ctx, claim, delay, cause); err != nil {
+	ctx, cancel := boundedContext(ctx, i.queryTimeout)
+	defer cancel()
+	tx, err := i.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin inbox retry transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := verifyClaimTx(ctx, tx, claim); err != nil {
 		return err
+	}
+	if business != nil {
+		if err := business(ctx, tx); err != nil {
+			return fmt.Errorf("record retry business state: %w", err)
+		}
+	}
+	message := ""
+	if cause != nil {
+		message = cause.Error()
+	}
+	if len(message) > 1000 {
+		message = message[:1000]
+	}
+	tag, err := tx.Exec(ctx, `UPDATE processed_messages SET status='RETRY_PENDING',next_attempt_at=now()+$4::bigint*interval '1 microsecond',last_error=NULLIF($5::text,''),claim_token=NULL,lease_expires_at=NULL,updated_at=now(),completed_at=NULL WHERE consumer_name=$1 AND message_id=$2 AND claim_token=$3 AND status='PROCESSING' AND lease_expires_at>now()`, claim.ConsumerName, claim.MessageID, claim.ClaimToken, durationMicroseconds(delay), message)
+	if err != nil {
+		return fmt.Errorf("schedule inbox retry: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrClaimLost
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit inbox retry: %w", err)
 	}
 	slog.Warn("inbox event scheduled for retry", "consumer", claim.ConsumerName, "event_id", claim.Event.ID, "aggregate_id", claim.Event.Aggregate.ID, "correlation_id", claim.Event.CorrelationID, "attempt", claim.Attempt, "retry_delay", delay, "error", cause)
 	return nil
 }
 
+func verifyClaimTx(ctx context.Context, tx pgx.Tx, claim InboxClaim) error {
+	if err := validateClaimIdentity(claim); err != nil {
+		return err
+	}
+	var owned bool
+	err := tx.QueryRow(ctx, `SELECT true FROM processed_messages WHERE consumer_name=$1 AND message_id=$2 AND claim_token=$3 AND status='PROCESSING' AND lease_expires_at>now() FOR UPDATE`, claim.ConsumerName, claim.MessageID, claim.ClaimToken).Scan(&owned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrClaimLost
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateClaimIdentity(claim InboxClaim) error {
+	if claim.MessageID == "" || claim.Event.ID == "" || claim.MessageID != claim.Event.ID || claim.ConsumerName == "" || claim.ClaimToken == "" {
+		return ErrClaimLost
+	}
+	return nil
+}
+
 // Renew extends a still-live processing lease. The fencing token prevents stale workers from renewing reclaimed work.
 func (i *Inbox) Renew(ctx context.Context, claim InboxClaim, extension time.Duration) (time.Time, error) {
+	if err := validateClaimIdentity(claim); err != nil {
+		return time.Time{}, err
+	}
 	ctx, cancel := boundedContext(ctx, i.queryTimeout)
 	defer cancel()
 	if extension <= 0 {
@@ -327,26 +402,6 @@ func (i *Inbox) Renew(ctx context.Context, claim InboxClaim, extension time.Dura
 		return time.Time{}, fmt.Errorf("renew inbox processing lease: %w", err)
 	}
 	return expires.UTC(), nil
-}
-
-func (i *Inbox) setClaimState(ctx context.Context, claim InboxClaim, delay time.Duration, cause error) error {
-	ctx, cancel := boundedContext(ctx, i.queryTimeout)
-	defer cancel()
-	message := ""
-	if cause != nil {
-		message = cause.Error()
-	}
-	if len(message) > 1000 {
-		message = message[:1000]
-	}
-	tag, err := i.pool.Exec(ctx, `UPDATE processed_messages SET status='RETRY_PENDING',next_attempt_at=now()+$4::bigint * interval '1 microsecond',last_error=NULLIF($5::text,''),claim_token=NULL,lease_expires_at=NULL,updated_at=now(),completed_at=NULL WHERE consumer_name=$1 AND message_id=$2 AND claim_token=$3 AND status='PROCESSING' AND lease_expires_at>now()`, claim.ConsumerName, claim.MessageID, claim.ClaimToken, durationMicroseconds(delay), message)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return ErrClaimLost
-	}
-	return nil
 }
 
 func boundedContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

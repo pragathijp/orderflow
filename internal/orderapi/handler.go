@@ -116,8 +116,8 @@ func normalizeAndValidate(request *domain.CreateOrder) error {
 		return errors.New("customer_reference must be at most 128 characters")
 	}
 	request.Currency = strings.ToUpper(strings.TrimSpace(request.Currency))
-	if !currencyPattern.MatchString(request.Currency) {
-		return errors.New("currency must be a three-letter ISO currency code")
+	if !currencyPattern.MatchString(request.Currency) || request.Currency != "INR" {
+		return errors.New("currency must be INR")
 	}
 	if len(request.Items) == 0 {
 		return errors.New("at least one item is required")

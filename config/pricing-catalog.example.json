@@ -1,0 +1,8 @@
+{
+  "version": "local-sample-v1",
+  "description": "Illustrative local development prices only; not production prices.",
+  "prices": [
+    {"sku": "SAMPLE-TEA-001", "unit_price_paise": 1250},
+    {"sku": "SAMPLE-MUG-001", "unit_price_paise": 49900}
+  ]
+}
