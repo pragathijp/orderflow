@@ -25,16 +25,21 @@ type Inbox interface {
 	Claim(context.Context, string, int, time.Duration) ([]postgres.InboxClaim, error)
 	Renew(context.Context, postgres.InboxClaim, time.Duration) (time.Time, error)
 	Complete(context.Context, postgres.InboxClaim, func(context.Context, pgx.Tx, domain.EventEnvelope) error) error
+	Fail(context.Context, postgres.InboxClaim, error, func(context.Context, pgx.Tx, domain.EventEnvelope) error) error
 	RetryWith(context.Context, postgres.InboxClaim, time.Duration, error, func(context.Context, pgx.Tx) error) error
 	RecordDisposition(context.Context, postgres.InboxClaim, string, string, string) error
 }
 
 type Attempts interface {
+	// Ensure must commit the PENDING/version-1 to PRICING/version-2 transition
+	// together with the stable attempt before returning to the API dispatch path.
 	Ensure(context.Context, postgres.InboxClaim) (postgres.PricingAttempt, error)
 	AuthorizeDispatch(context.Context, postgres.InboxClaim, string, int) (int, error)
 	StageResponse(context.Context, postgres.InboxClaim, string, pricingcontract.QuoteResponse) error
 	StageFailure(context.Context, postgres.InboxClaim, string, string, int) error
 	RecordTransientFailureTx(context.Context, pgx.Tx, postgres.InboxClaim, string, string) error
+	FinalizeSuccessTx(context.Context, pgx.Tx, postgres.InboxClaim, string) error
+	FinalizeFailureTx(context.Context, pgx.Tx, postgres.InboxClaim, string) error
 }
 
 type QuoteClient interface {
@@ -119,13 +124,15 @@ func (w *Worker) ProcessClaim(ctx context.Context, claim postgres.InboxClaim) er
 		if claim.Event.Aggregate.Type != "order" || claim.Event.Aggregate.Version != 1 {
 			return errors.New("pricing worker requires order.created aggregate version 1")
 		}
-		return w.withLease(ctx, claim, func(workCtx context.Context) error { return w.processOrder(workCtx, claim) })
+		return w.withLease(ctx, claim, func(workCtx context.Context, stopRenewal func() error) error {
+			return w.processOrder(workCtx, claim, stopRenewal)
+		})
 	default:
 		return fmt.Errorf("unsupported pricing worker event type %q", claim.Event.Type)
 	}
 }
 
-func (w *Worker) processOrder(ctx context.Context, claim postgres.InboxClaim) error {
+func (w *Worker) processOrder(ctx context.Context, claim postgres.InboxClaim, stopRenewal func() error) error {
 	var data domain.OrderCreatedData
 	if err := json.Unmarshal(claim.Event.Data, &data); err != nil {
 		return fmt.Errorf("decode order.created data: %w", err)
@@ -134,30 +141,45 @@ func (w *Worker) processOrder(ctx context.Context, claim postgres.InboxClaim) er
 	// them before an attempt can be created; see reported design limitation.
 	if data.Currency != "INR" {
 		detail := "pricing worker supports INR only; observed currency " + data.Currency
+		if err := stopRenewal(); err != nil {
+			return fmt.Errorf("stop pricing lease renewal before recording disposition: %w", err)
+		}
 		if err := w.inbox.RecordDisposition(ctx, claim, postgres.DispositionUnsupportedCurrency, data.Currency, detail); err != nil {
 			return fmt.Errorf("record unsupported currency disposition: %w", err)
 		}
 		return nil
 	}
+	// Ensure commits the pricing-start transition and stable attempt before the
+	// worker can authorize or issue an external request.
 	attempt, err := w.attempts.Ensure(ctx, claim)
 	if err != nil {
 		return fmt.Errorf("ensure durable pricing attempt: %w", err)
 	}
 	switch attempt.Status {
 	case "RESPONSE_READY", "FAILURE_READY":
-		// B3 owns terminal order/inbox/outbox completion. Leave the live inbox
-		// claim to expire so B3 can safely recover the staged outcome.
-		return nil
+		// Ready outcomes are durable across crashes. Finalize them under the
+		// current claim without issuing another external request.
+		if attempt.Status == "RESPONSE_READY" {
+			return w.finalizeSuccess(ctx, claim, attempt.ID, stopRenewal)
+		}
+		return w.finalizeFailure(ctx, claim, attempt.ID, attempt.TerminalFailureCode, stopRenewal)
 	case "PENDING":
 	default:
 		return fmt.Errorf("pricing attempt has unexpected status %q", attempt.Status)
 	}
 	if attempt.RequestAttemptCount >= w.cfg.MaximumDispatches {
-		return w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, w.cfg.MaximumDispatches)
+		if err := w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, w.cfg.MaximumDispatches); err != nil {
+			return err
+		}
+		return w.finalizeFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, stopRenewal)
 	}
-	if _, err := w.attempts.AuthorizeDispatch(ctx, claim, attempt.ID, w.cfg.MaximumDispatches); err != nil {
+	dispatchCount, err := w.attempts.AuthorizeDispatch(ctx, claim, attempt.ID, w.cfg.MaximumDispatches)
+	if err != nil {
 		if errors.Is(err, postgres.ErrDispatchLimit) {
-			return w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, w.cfg.MaximumDispatches)
+			if stageErr := w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, w.cfg.MaximumDispatches); stageErr != nil {
+				return stageErr
+			}
+			return w.finalizeFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, stopRenewal)
 		}
 		return fmt.Errorf("authorize pricing API dispatch: %w", err)
 	}
@@ -168,29 +190,76 @@ func (w *Worker) processOrder(ctx context.Context, claim postgres.InboxClaim) er
 		return ctx.Err()
 	}
 	if callErr == nil {
-		return w.attempts.StageResponse(ctx, claim, attempt.ID, response)
+		if err := w.attempts.StageResponse(ctx, claim, attempt.ID, response); err != nil {
+			return err
+		}
+		return w.finalizeSuccess(ctx, claim, attempt.ID, stopRenewal)
 	}
 	var clientErr *pricingclient.ClientError
 	if !errors.As(callErr, &clientErr) {
 		return fmt.Errorf("pricing API returned an unclassified error: %w", callErr)
 	}
 	if clientErr.Kind == pricingclient.ErrorPermanentAPI {
-		return w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.StablePermanentPricingFailure(clientErr.Code), w.cfg.MaximumDispatches)
+		failureCode := postgres.StablePermanentPricingFailure(clientErr.Code)
+		if err := w.attempts.StageFailure(ctx, claim, attempt.ID, failureCode, w.cfg.MaximumDispatches); err != nil {
+			return err
+		}
+		return w.finalizeFailure(ctx, claim, attempt.ID, failureCode, stopRenewal)
 	}
 	if clientErr.Kind != pricingclient.ErrorTransport && clientErr.Kind != pricingclient.ErrorTimeout && clientErr.Kind != pricingclient.ErrorRetryableAPI && clientErr.Kind != pricingclient.ErrorMalformedResponse {
 		return fmt.Errorf("pricing API error is not retryable by the worker: %w", callErr)
 	}
-	if attempt.RequestAttemptCount+1 >= w.cfg.MaximumDispatches {
-		return w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, w.cfg.MaximumDispatches)
+	if dispatchCount >= w.cfg.MaximumDispatches {
+		if err := w.attempts.StageFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, w.cfg.MaximumDispatches); err != nil {
+			return err
+		}
+		return w.finalizeFailure(ctx, claim, attempt.ID, postgres.PricingFailureRetriesExhausted, stopRenewal)
 	}
 	errorCode := transientCode(clientErr.Kind)
-	delay := w.retryDelay(attempt.RequestAttemptCount + 1)
+	delay := w.retryDelay(dispatchCount)
+	if err := stopRenewal(); err != nil {
+		return fmt.Errorf("stop pricing lease renewal before retry scheduling: %w", err)
+	}
 	if err := w.inbox.RetryWith(ctx, claim, delay, errors.New(errorCode), func(txCtx context.Context, tx pgx.Tx) error {
 		return w.attempts.RecordTransientFailureTx(txCtx, tx, claim, attempt.ID, errorCode)
 	}); err != nil {
 		return fmt.Errorf("atomically schedule pricing retry: %w", err)
 	}
 	return nil
+}
+
+func (w *Worker) finalizeSuccess(ctx context.Context, claim postgres.InboxClaim, attemptID string, stopRenewal func() error) error {
+	if err := stopRenewal(); err != nil {
+		return fmt.Errorf("stop pricing lease renewal before success finalization: %w", err)
+	}
+	return w.inbox.Complete(ctx, claim, func(txCtx context.Context, tx pgx.Tx, _ domain.EventEnvelope) error {
+		return w.attempts.FinalizeSuccessTx(txCtx, tx, claim, attemptID)
+	})
+}
+
+func (w *Worker) finalizeFailure(ctx context.Context, claim postgres.InboxClaim, attemptID, failureCode string, stopRenewal func() error) error {
+	if !isStableTerminalFailure(failureCode) {
+		return fmt.Errorf("pricing attempt has unsupported terminal failure code %q", failureCode)
+	}
+	if err := stopRenewal(); err != nil {
+		return fmt.Errorf("stop pricing lease renewal before failure finalization: %w", err)
+	}
+	// Keep the failure cause bounded and stable. Inbox.Fail persists it in
+	// processed_messages.last_error and logs it after the transaction commits.
+	cause := errors.New(failureCode)
+	return w.inbox.Fail(ctx, claim, cause, func(txCtx context.Context, tx pgx.Tx, _ domain.EventEnvelope) error {
+		return w.attempts.FinalizeFailureTx(txCtx, tx, claim, attemptID)
+	})
+}
+
+func isStableTerminalFailure(code string) bool {
+	switch code {
+	case postgres.PricingFailureUnknownSKU, postgres.PricingFailureArithmeticOverflow,
+		postgres.PricingFailurePermanentAPI, postgres.PricingFailureRetriesExhausted:
+		return true
+	default:
+		return false
+	}
 }
 
 func transientCode(kind pricingclient.ErrorKind) string {
@@ -289,10 +358,14 @@ func waitContext(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (w *Worker) withLease(ctx context.Context, claim postgres.InboxClaim, process func(context.Context) error) error {
+func (w *Worker) withLease(ctx context.Context, claim postgres.InboxClaim, process func(context.Context, func() error) error) error {
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	leaseErr := make(chan error, 1)
+	heartbeatCtx, cancelHeartbeat := context.WithCancel(workCtx)
+	defer cancelHeartbeat()
+	var heartbeatMu sync.Mutex
+	var heartbeatErr error
+	heartbeatStopped := false
 	stop := make(chan struct{})
 	var heartbeat sync.WaitGroup
 	heartbeat.Add(1)
@@ -304,27 +377,43 @@ func (w *Worker) withLease(ctx context.Context, claim postgres.InboxClaim, proce
 			select {
 			case <-stop:
 				return
-			case <-workCtx.Done():
+			case <-heartbeatCtx.Done():
 				return
 			case <-ticker.C:
-				if _, err := w.inbox.Renew(workCtx, claim, w.cfg.LeaseDuration); err != nil {
-					select {
-					case leaseErr <- err:
-					default:
-					}
+				heartbeatMu.Lock()
+				if heartbeatStopped {
+					heartbeatMu.Unlock()
+					return
+				}
+				_, err := w.inbox.Renew(heartbeatCtx, claim, w.cfg.LeaseDuration)
+				if err != nil {
+					heartbeatErr = err
+					heartbeatMu.Unlock()
 					cancel()
 					return
 				}
+				heartbeatMu.Unlock()
 			}
 		}
 	}()
-	err := process(workCtx)
-	close(stop)
-	heartbeat.Wait()
-	select {
-	case lost := <-leaseErr:
-		return fmt.Errorf("pricing inbox lease renewal failed; claim abandoned: %w", lost)
-	default:
+	var stopOnce sync.Once
+	stopRenewal := func() error {
+		stopOnce.Do(func() {
+			heartbeatMu.Lock()
+			heartbeatStopped = true
+			heartbeatMu.Unlock()
+			close(stop)
+			cancelHeartbeat()
+			heartbeat.Wait()
+		})
+		heartbeatMu.Lock()
+		defer heartbeatMu.Unlock()
+		return heartbeatErr
+	}
+	defer stopRenewal()
+	err := process(workCtx, stopRenewal)
+	if heartbeatErr := stopRenewal(); heartbeatErr != nil {
+		return fmt.Errorf("pricing inbox lease renewal failed; claim abandoned: %w", heartbeatErr)
 	}
 	return err
 }

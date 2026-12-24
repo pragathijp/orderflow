@@ -1,3 +1,4 @@
+
 -- +goose Up
 ALTER TABLE processed_messages DROP CONSTRAINT processed_messages_status_check;
 ALTER TABLE processed_messages ADD CONSTRAINT processed_messages_status_check

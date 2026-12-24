@@ -22,6 +22,7 @@ import (
 
 var (
 	ErrPricingAttemptConflict = errors.New("pricing attempt request conflicts with its durable record")
+	ErrPricingOrderConflict   = errors.New("order state or version conflicts with pricing start")
 	ErrDispatchInFlight       = errors.New("pricing dispatch is already unresolved for this claim")
 	ErrDispatchLimit          = errors.New("pricing dispatch limit has been reached")
 	ErrAttemptOutcomeReady    = errors.New("pricing attempt already has a durable outcome")
@@ -66,12 +67,13 @@ func NewPricingAttempts(pool *pgxpool.Pool, queryTimeout time.Duration) *Pricing
 	return &PricingAttempts{pool: pool, queryTimeout: queryTimeout}
 }
 
-// Ensure creates one logical attempt per order and source order.created event,
-// or verifies and returns the existing immutable request identity.
+// Ensure atomically moves an order from PENDING/version 1 to PRICING/version 2
+// while creating or verifying its logical attempt. Reprocessing an already
+// started order is idempotent when its existing attempt identity still matches.
 func (p *PricingAttempts) Ensure(ctx context.Context, claim InboxClaim) (PricingAttempt, error) {
 	ctx, cancel := boundedContext(ctx, p.queryTimeout)
 	defer cancel()
-	if claim.Event.Type != "order.created" || claim.Event.Aggregate.Type != "order" || claim.Event.Aggregate.ID == "" || claim.MessageID != claim.Event.ID {
+	if claim.Event.Type != "order.created" || claim.Event.Aggregate.Type != "order" || claim.Event.Aggregate.ID == "" || claim.Event.Aggregate.Version != 1 || claim.MessageID != claim.Event.ID {
 		return PricingAttempt{}, errors.New("pricing attempt requires a matching order.created inbox claim")
 	}
 	var data domain.OrderCreatedData
@@ -89,12 +91,27 @@ func (p *PricingAttempts) Ensure(ctx context.Context, claim InboxClaim) (Pricing
 	if err := verifyClaimTx(ctx, tx, claim); err != nil {
 		return PricingAttempt{}, err
 	}
+	var orderState string
+	var orderVersion int64
+	err = tx.QueryRow(ctx, `SELECT state,aggregate_version FROM orders WHERE id=$1 FOR UPDATE`, data.OrderID).Scan(&orderState, &orderVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PricingAttempt{}, ErrNotFound
+	}
+	if err != nil {
+		return PricingAttempt{}, fmt.Errorf("lock order for pricing start: %w", err)
+	}
+	if !((orderState == "PENDING" && orderVersion == 1) || (orderState == "PRICING" && orderVersion == 2)) {
+		return PricingAttempt{}, ErrPricingOrderConflict
+	}
 	var attemptID string
 	err = tx.QueryRow(ctx, `SELECT id::text FROM pricing_attempts WHERE order_id=$1 AND source_message_id=$2 FOR UPDATE`, data.OrderID, claim.Event.ID).Scan(&attemptID)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return PricingAttempt{}, fmt.Errorf("read pricing attempt: %w", err)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
+		if orderState != "PENDING" {
+			return PricingAttempt{}, ErrPricingOrderConflict
+		}
 		attemptID, err = domain.NewID()
 		if err != nil {
 			return PricingAttempt{}, err
@@ -130,8 +147,20 @@ func (p *PricingAttempts) Ensure(ctx context.Context, claim InboxClaim) (Pricing
 	if !equalBytes(attempt.RequestHash, wantHash) || attempt.IdempotencyKey != wantKey {
 		return PricingAttempt{}, ErrPricingAttemptConflict
 	}
+	if attempt.Status == "SUCCEEDED" || attempt.Status == "FAILED" {
+		return PricingAttempt{}, ErrPricingOrderConflict
+	}
+	if orderState == "PENDING" {
+		tag, err := tx.Exec(ctx, `UPDATE orders SET state='PRICING',aggregate_version=2,updated_at=now() WHERE id=$1 AND state='PENDING' AND aggregate_version=1`, data.OrderID)
+		if err != nil {
+			return PricingAttempt{}, fmt.Errorf("transition order to PRICING: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return PricingAttempt{}, ErrPricingOrderConflict
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
-		return PricingAttempt{}, fmt.Errorf("commit pricing attempt: %w", err)
+		return PricingAttempt{}, fmt.Errorf("commit pricing start and attempt: %w", err)
 	}
 	return attempt, nil
 }

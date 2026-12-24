@@ -33,6 +33,22 @@ type OrderItem struct {
 	Quantity int64  `json:"quantity"`
 }
 
+type PricingLine struct {
+	SKU            string `json:"sku"`
+	Quantity       int64  `json:"quantity"`
+	UnitPricePaise int64  `json:"unit_price_paise"`
+	LineTotalPaise int64  `json:"line_total_paise"`
+}
+
+type PricingResult struct {
+	ResultID       string        `json:"result_id"`
+	QuoteID        string        `json:"quote_id"`
+	Currency       string        `json:"currency"`
+	CatalogVersion string        `json:"catalog_version"`
+	TotalPaise     int64         `json:"total_paise"`
+	Lines          []PricingLine `json:"lines"`
+}
+
 type AcceptedOrder struct {
 	OrderID       string     `json:"order_id"`
 	State         OrderState `json:"state"`
@@ -40,14 +56,15 @@ type AcceptedOrder struct {
 }
 
 type Order struct {
-	ID               string      `json:"order_id"`
-	State            OrderState  `json:"state"`
-	Currency         string      `json:"currency"`
-	Items            []OrderItem `json:"items"`
-	CreatedAt        time.Time   `json:"created_at"`
-	UpdatedAt        time.Time   `json:"updated_at"`
-	AggregateVersion int64       `json:"aggregate_version"`
-	FailureCode      string      `json:"failure_code,omitempty"`
+	ID               string         `json:"order_id"`
+	State            OrderState     `json:"state"`
+	Currency         string         `json:"currency"`
+	Items            []OrderItem    `json:"items"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	AggregateVersion int64          `json:"aggregate_version"`
+	FailureCode      string         `json:"failure_code,omitempty"`
+	Pricing          *PricingResult `json:"pricing,omitempty"`
 }
 
 type EventEnvelope struct {

@@ -19,8 +19,15 @@ import (
 type testInbox struct {
 	mu                  sync.Mutex
 	completed           int
+	failed              int
 	retried             int
 	renewErr            error
+	renewCalls          int
+	renewAfterTerminal  int
+	terminalizing       bool
+	lastFailureCause    string
+	renewNotify         chan struct{}
+	renewBlock          <-chan struct{}
 	retryCallbackErr    error
 	claimFunc           func(context.Context, string, int, time.Duration) ([]postgres.InboxClaim, error)
 	dispositionReason   string
@@ -38,15 +45,71 @@ func (i *testInbox) Claim(ctx context.Context, consumer string, limit int, lease
 }
 func (i *testInbox) Renew(ctx context.Context, _ postgres.InboxClaim, _ time.Duration) (time.Time, error) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
+	i.renewCalls++
+	if i.terminalizing || i.completed > 0 || i.failed > 0 {
+		i.renewAfterTerminal++
+		i.mu.Unlock()
+		return time.Time{}, postgres.ErrClaimLost
+	}
 	if i.renewErr != nil {
-		return time.Time{}, i.renewErr
+		err := i.renewErr
+		i.mu.Unlock()
+		return time.Time{}, err
+	}
+	notify, block := i.renewNotify, i.renewBlock
+	i.mu.Unlock()
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return time.Time{}, ctx.Err()
+		}
 	}
 	return time.Now().Add(time.Minute), nil
 }
-func (i *testInbox) Complete(_ context.Context, _ postgres.InboxClaim, _ func(context.Context, pgx.Tx, domain.EventEnvelope) error) error {
+func (i *testInbox) Complete(ctx context.Context, claim postgres.InboxClaim, business func(context.Context, pgx.Tx, domain.EventEnvelope) error) error {
+	i.mu.Lock()
+	i.terminalizing = true
+	i.mu.Unlock()
+	if business != nil {
+		if err := business(ctx, nil, claim.Event); err != nil {
+			i.mu.Lock()
+			i.terminalizing = false
+			i.mu.Unlock()
+			return err
+		}
+	}
 	i.mu.Lock()
 	i.completed++
+	i.terminalizing = false
+	i.mu.Unlock()
+	return nil
+}
+func (i *testInbox) Fail(ctx context.Context, claim postgres.InboxClaim, cause error, business func(context.Context, pgx.Tx, domain.EventEnvelope) error) error {
+	if cause == nil {
+		return errors.New("missing failure cause")
+	}
+	i.mu.Lock()
+	i.terminalizing = true
+	i.lastFailureCause = cause.Error()
+	i.mu.Unlock()
+	if business != nil {
+		if err := business(ctx, nil, claim.Event); err != nil {
+			i.mu.Lock()
+			i.terminalizing = false
+			i.mu.Unlock()
+			return err
+		}
+	}
+	i.mu.Lock()
+	i.failed++
+	i.terminalizing = false
 	i.mu.Unlock()
 	return nil
 }
@@ -78,6 +141,11 @@ type testAttempts struct {
 	transientCode  string
 	stageErr       error
 	ensureCalls    int
+	finalizeErr    error
+	finalized      int
+	failed         int
+	finalizedID    string
+	failedID       string
 }
 
 func (a *testAttempts) Ensure(context.Context, postgres.InboxClaim) (postgres.PricingAttempt, error) {
@@ -100,6 +168,16 @@ func (a *testAttempts) RecordTransientFailureTx(_ context.Context, _ pgx.Tx, _ p
 	a.transientCode = code
 	return a.stageErr
 }
+func (a *testAttempts) FinalizeSuccessTx(_ context.Context, _ pgx.Tx, _ postgres.InboxClaim, attemptID string) error {
+	a.finalized++
+	a.finalizedID = attemptID
+	return a.finalizeErr
+}
+func (a *testAttempts) FinalizeFailureTx(_ context.Context, _ pgx.Tx, _ postgres.InboxClaim, attemptID string) error {
+	a.failed++
+	a.failedID = attemptID
+	return a.finalizeErr
+}
 
 type testClient struct {
 	response pricingcontract.QuoteResponse
@@ -109,6 +187,7 @@ type testClient struct {
 	called   int
 	block    bool
 	started  chan struct{}
+	release  <-chan struct{}
 }
 
 func (c *testClient) Quote(ctx context.Context, req pricingcontract.QuoteRequest, key string) (pricingcontract.QuoteResponse, error) {
@@ -124,6 +203,19 @@ func (c *testClient) Quote(ctx context.Context, req pricingcontract.QuoteRequest
 		}
 		<-ctx.Done()
 		return pricingcontract.QuoteResponse{}, &pricingclient.ClientError{Kind: pricingclient.ErrorCancelled}
+	}
+	if c.release != nil {
+		if c.started != nil {
+			select {
+			case c.started <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return pricingcontract.QuoteResponse{}, &pricingclient.ClientError{Kind: pricingclient.ErrorCancelled}
+		}
 	}
 	return c.response, c.err
 }
@@ -145,23 +237,34 @@ func workerFixture(t *testing.T) (*Worker, *testInbox, *testAttempts, *testClien
 	return w, inbox, attempts, client, claim
 }
 
-func TestProcessClaimSuccessUsesStableKeyAndStagesResponse(t *testing.T) {
-	w, _, attempts, client, claim := workerFixture(t)
+func TestProcessClaimSuccessUsesStableKeyAndFinalizes(t *testing.T) {
+	w, inbox, attempts, client, claim := workerFixture(t)
 	if err := w.ProcessClaim(context.Background(), claim); err != nil {
 		t.Fatal(err)
 	}
-	if client.called != 1 || client.key != attempts.attempt.IdempotencyKey || client.request.PricingAttemptID != attempts.attempt.ID || attempts.stagedResponse != 1 || attempts.stagedFailure != "" {
+	if client.called != 1 || client.key != attempts.attempt.IdempotencyKey || client.request.PricingAttemptID != attempts.attempt.ID || attempts.stagedResponse != 1 || attempts.stagedFailure != "" || attempts.finalized != 1 || attempts.finalizedID != attempts.attempt.ID || inbox.completed != 1 {
 		t.Fatalf("unexpected success path: client=%#v attempts=%#v", client, attempts)
 	}
 }
 
-func TestPermanentPricingErrorStagesStableFailure(t *testing.T) {
+func TestPricingStartFailurePreventsDispatch(t *testing.T) {
 	w, _, attempts, client, claim := workerFixture(t)
+	attempts.ensureErr = errors.New("pricing start transaction failed")
+	if err := w.ProcessClaim(context.Background(), claim); !errors.Is(err, attempts.ensureErr) {
+		t.Fatalf("ProcessClaim error=%v, want pricing start transaction error", err)
+	}
+	if client.called != 0 || attempts.dispatches != 0 {
+		t.Fatalf("worker dispatched before pricing start succeeded: API calls=%d dispatch authorizations=%d", client.called, attempts.dispatches)
+	}
+}
+
+func TestPermanentPricingErrorFinalizesStableFailure(t *testing.T) {
+	w, inbox, attempts, client, claim := workerFixture(t)
 	client.err = &pricingclient.ClientError{Kind: pricingclient.ErrorPermanentAPI, Code: postgres.PricingFailureUnknownSKU}
 	if err := w.ProcessClaim(context.Background(), claim); err != nil {
 		t.Fatal(err)
 	}
-	if attempts.stagedFailure != postgres.PricingFailureUnknownSKU || attempts.stagedResponse != 0 {
+	if attempts.stagedFailure != postgres.PricingFailureUnknownSKU || attempts.stagedResponse != 0 || attempts.failed != 1 || attempts.failedID != attempts.attempt.ID || inbox.failed != 1 || inbox.lastFailureCause != postgres.PricingFailureUnknownSKU {
 		t.Fatalf("unexpected permanent failure handling: %#v", attempts)
 	}
 }
@@ -181,13 +284,13 @@ func TestRetryableFailuresAndMalformedResponseUseBoundedTransientPath(t *testing
 	}
 }
 
-func TestDispatchExhaustionStagesExistingStableCode(t *testing.T) {
-	w, _, attempts, client, claim := workerFixture(t)
+func TestDispatchExhaustionFinalizesExistingStableCode(t *testing.T) {
+	w, inbox, attempts, client, claim := workerFixture(t)
 	attempts.attempt.RequestAttemptCount = 3
 	if err := w.ProcessClaim(context.Background(), claim); err != nil {
 		t.Fatal(err)
 	}
-	if client.called != 0 || attempts.stagedFailure != postgres.PricingFailureRetriesExhausted {
+	if client.called != 0 || attempts.stagedFailure != postgres.PricingFailureRetriesExhausted || attempts.failed != 1 || inbox.lastFailureCause != postgres.PricingFailureRetriesExhausted {
 		t.Fatalf("unexpected exhaustion: client calls=%d failure=%s", client.called, attempts.stagedFailure)
 	}
 }
@@ -195,15 +298,90 @@ func TestDispatchExhaustionStagesExistingStableCode(t *testing.T) {
 func TestReadyOutcomesNeverRedispatch(t *testing.T) {
 	for _, status := range []string{"RESPONSE_READY", "FAILURE_READY"} {
 		t.Run(status, func(t *testing.T) {
-			w, _, attempts, client, claim := workerFixture(t)
+			w, inbox, attempts, client, claim := workerFixture(t)
 			attempts.attempt.Status = status
+			attempts.attempt.TerminalFailureCode = postgres.PricingFailurePermanentAPI
 			if err := w.ProcessClaim(context.Background(), claim); err != nil {
 				t.Fatal(err)
 			}
 			if client.called != 0 || attempts.dispatches != 0 {
 				t.Fatalf("ready outcome redispatched: calls=%d dispatches=%d", client.called, attempts.dispatches)
 			}
+			if status == "RESPONSE_READY" && (attempts.finalized != 1 || inbox.completed != 1) {
+				t.Fatalf("response-ready outcome was not finalized: attempt=%#v inbox=%#v", attempts, inbox)
+			}
+			if status == "FAILURE_READY" && (attempts.failed != 1 || inbox.failed != 1 || inbox.lastFailureCause != postgres.PricingFailurePermanentAPI) {
+				t.Fatalf("failure-ready outcome was not finalized: attempt=%#v inbox=%#v", attempts, inbox)
+			}
 		})
+	}
+}
+
+func TestFinalizationErrorIsReturnedAfterOutcomeStaging(t *testing.T) {
+	w, inbox, attempts, client, claim := workerFixture(t)
+	wantErr := errors.New("injected finalization failure")
+	attempts.finalizeErr = wantErr
+	err := w.ProcessClaim(context.Background(), claim)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ProcessClaim error=%v, want finalization error", err)
+	}
+	if client.called != 1 || attempts.stagedResponse != 1 || attempts.finalized != 1 || inbox.completed != 0 {
+		t.Fatalf("finalization error lost the staged outcome or was swallowed: client=%#v attempts=%#v inbox=%#v", client, attempts, inbox)
+	}
+}
+
+func TestHeartbeatStopsBeforeSuccessfulTerminalization(t *testing.T) {
+	w, inbox, attempts, client, claim := workerFixture(t)
+	w.cfg.LeaseRenewal = 5 * time.Millisecond
+	clientStarted := make(chan struct{}, 1)
+	clientRelease := make(chan struct{})
+	renewRelease := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var clientReleaseOnce, renewReleaseOnce sync.Once
+	releaseClient := func() { clientReleaseOnce.Do(func() { close(clientRelease) }) }
+	releaseRenewal := func() { renewReleaseOnce.Do(func() { close(renewRelease) }) }
+	defer func() {
+		releaseClient()
+		releaseRenewal()
+	}()
+	client.started = clientStarted
+	client.release = clientRelease
+	inbox.renewNotify = make(chan struct{}, 1)
+	inbox.renewBlock = renewRelease
+	result := make(chan error, 1)
+	go func() { result <- w.ProcessClaim(ctx, claim) }()
+	select {
+	case <-clientStarted:
+	case <-time.After(time.Second):
+		t.Fatal("pricing request did not start")
+	}
+	select {
+	case <-inbox.renewNotify:
+	case <-time.After(time.Second):
+		t.Fatal("lease heartbeat did not start")
+	}
+	releaseClient()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("processing returned before the in-flight heartbeat was released")
+		}
+	case <-time.After(20 * time.Millisecond):
+	}
+	releaseRenewal()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("successful finalization was reported as a heartbeat failure: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not finish after heartbeat release")
+	}
+	inbox.mu.Lock()
+	defer inbox.mu.Unlock()
+	if attempts.finalized != 1 || inbox.completed != 1 || inbox.renewAfterTerminal != 0 {
+		t.Fatalf("terminalization raced a lease renewal: finalized=%d completed=%d renew_after_terminal=%d", attempts.finalized, inbox.completed, inbox.renewAfterTerminal)
 	}
 }
 

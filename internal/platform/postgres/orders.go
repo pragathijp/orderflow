@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -228,5 +229,93 @@ func (s *Store) GetOrder(ctx context.Context, id string) (domain.Order, error) {
 	}
 	order.CreatedAt = order.CreatedAt.UTC()
 	order.UpdatedAt = order.UpdatedAt.UTC()
+	if order.State == domain.OrderState("PRICED") && order.AggregateVersion == 3 {
+		pricing, err := s.getPricingResult(ctx, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return order, nil
+			}
+			return domain.Order{}, err
+		}
+		order.Pricing = pricing
+	}
 	return order, nil
+}
+
+func (s *Store) getPricingResult(ctx context.Context, orderID string) (*domain.PricingResult, error) {
+	var pricing domain.PricingResult
+	err := s.pool.QueryRow(ctx, `
+		SELECT pr.id::text, pr.quote_id, pr.currency, pr.catalog_version, pr.total_paise
+		FROM pricing_results AS pr
+		JOIN pricing_attempts AS pa
+		  ON pa.id = pr.pricing_attempt_id
+		 AND pa.order_id = pr.order_id
+		WHERE pr.order_id = $1
+		  AND pa.status = 'SUCCEEDED'
+		ORDER BY pr.created_at DESC, pr.id DESC
+		LIMIT 1`, orderID).Scan(
+		&pricing.ResultID,
+		&pricing.QuoteID,
+		&pricing.Currency,
+		&pricing.CatalogVersion,
+		&pricing.TotalPaise,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query pricing result: %w", err)
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT sku, quantity, unit_price_paise, line_total_paise
+		FROM pricing_result_lines
+		WHERE pricing_result_id = $1
+		  AND order_id = $2
+		ORDER BY line_number`, pricing.ResultID, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("query pricing result lines: %w", err)
+	}
+	defer rows.Close()
+
+	pricing.Lines = make([]domain.PricingLine, 0)
+	for rows.Next() {
+		var line domain.PricingLine
+		if err := rows.Scan(&line.SKU, &line.Quantity, &line.UnitPricePaise, &line.LineTotalPaise); err != nil {
+			return nil, fmt.Errorf("scan pricing result line: %w", err)
+		}
+		pricing.Lines = append(pricing.Lines, line)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pricing result lines: %w", err)
+	}
+	var orderLineCount, resultLineCount, matchedLineCount int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*) FROM order_items WHERE order_id=$1),
+			(SELECT count(*) FROM pricing_result_lines WHERE pricing_result_id=$2 AND order_id=$1),
+			(SELECT count(*) FROM pricing_result_lines AS prl
+			 JOIN order_items AS oi
+			   ON oi.order_id=prl.order_id
+			  AND oi.line_number=prl.line_number
+			  AND oi.sku=prl.sku
+			  AND oi.quantity=prl.quantity
+			 WHERE prl.pricing_result_id=$2 AND prl.order_id=$1)`,
+		orderID, pricing.ResultID).Scan(&orderLineCount, &resultLineCount, &matchedLineCount); err != nil {
+		return nil, fmt.Errorf("query pricing result completeness: %w", err)
+	}
+	if orderLineCount == 0 || resultLineCount != orderLineCount || matchedLineCount != orderLineCount || len(pricing.Lines) != orderLineCount {
+		return nil, ErrNotFound
+	}
+	var lineTotal int64
+	for _, line := range pricing.Lines {
+		if line.LineTotalPaise <= 0 || lineTotal > math.MaxInt64-line.LineTotalPaise {
+			return nil, ErrNotFound
+		}
+		lineTotal += line.LineTotalPaise
+	}
+	if lineTotal != pricing.TotalPaise {
+		return nil, ErrNotFound
+	}
+	return &pricing, nil
 }

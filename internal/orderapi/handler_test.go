@@ -169,6 +169,79 @@ func TestGetUnknownOrderAndInvalidID(t *testing.T) {
 	}
 }
 
+func TestGetOrderIncludesPersistedPricingAndOmitsPricingBeforeFailure(t *testing.T) {
+	store := newMemoryStore()
+	handler := NewHandler(store)
+	for _, lifecycle := range []struct {
+		name    string
+		state   domain.OrderState
+		version int64
+		failure string
+		pricing *domain.PricingResult
+	}{
+		{name: "pending", state: domain.OrderState("PENDING"), version: 1},
+		{name: "pricing", state: domain.OrderState("PRICING"), version: 2},
+		{name: "failed", state: domain.OrderState("FAILED"), version: 3, failure: postgres.PricingFailureUnknownSKU},
+		{name: "priced", state: domain.OrderState("PRICED"), version: 3, pricing: &domain.PricingResult{
+			ResultID: "11111111-1111-4111-8111-111111111112", QuoteID: "quote-test",
+			Currency: "INR", CatalogVersion: "catalog-v1",
+			TotalPaise: 9223372036854775807,
+			Lines: []domain.PricingLine{{
+				SKU: "SAMPLE-MUG-001", Quantity: 1,
+				UnitPricePaise: 9223372036854775807, LineTotalPaise: 9223372036854775807,
+			}},
+		}},
+	} {
+		t.Run(lifecycle.name, func(t *testing.T) {
+			orderID, err := domain.NewID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			store.byID[orderID] = domain.Order{
+				ID: orderID, State: lifecycle.state, Currency: "INR",
+				Items:     []domain.OrderItem{{SKU: "SAMPLE-MUG-001", Quantity: 1}},
+				CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+				AggregateVersion: lifecycle.version, FailureCode: lifecycle.failure,
+				Pricing: lifecycle.pricing,
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/orders/"+orderID, nil))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("GET status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+			}
+			var response map[string]json.RawMessage
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if lifecycle.state == domain.OrderState("PRICED") {
+				var pricing domain.PricingResult
+				if err := json.Unmarshal(response["pricing"], &pricing); err != nil {
+					t.Fatal(err)
+				}
+				if pricing.TotalPaise != 9223372036854775807 ||
+					len(pricing.Lines) != 1 ||
+					pricing.Lines[0].UnitPricePaise != 9223372036854775807 ||
+					pricing.Lines[0].LineTotalPaise != 9223372036854775807 {
+					t.Fatalf("large integer paise was not preserved: %#v", pricing)
+				}
+			} else if _, exists := response["pricing"]; exists {
+				t.Fatalf("%s order exposed pricing: %s", lifecycle.name, recorder.Body.String())
+			}
+			if lifecycle.state == domain.OrderState("FAILED") {
+				var failure struct {
+					FailureCode string `json:"failure_code"`
+				}
+				if err := json.Unmarshal(recorder.Body.Bytes(), &failure); err != nil {
+					t.Fatal(err)
+				}
+				if failure.FailureCode != postgres.PricingFailureUnknownSKU {
+					t.Fatalf("failed order loss failure_code: %s", recorder.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestDatabaseFailureDoesNotAcceptOrder(t *testing.T) {
 	store := newMemoryStore()
 	store.failWith = errors.New("database connection refused")

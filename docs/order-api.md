@@ -77,6 +77,37 @@ Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8080/v1/orders/$($accepted.
 
 The response includes order ID, state, currency, items, UTC timestamps, aggregate version, and failure code when present. Unknown valid UUIDs return 404; malformed IDs return 400.
 
+After pricing succeeds, the response also includes the persisted pricing result:
+
+```json
+{
+  "order_id": "order-uuid",
+  "state": "PRICED",
+  "currency": "INR",
+  "items": [
+    {"sku": "SKU-RED-1", "quantity": 2}
+  ],
+  "aggregate_version": 3,
+  "pricing": {
+    "result_id": "pricing-result-uuid",
+    "quote_id": "quote-identifier",
+    "currency": "INR",
+    "catalog_version": "catalog-v1",
+    "total_paise": 52400,
+    "lines": [
+      {
+        "sku": "SKU-RED-1",
+        "quantity": 2,
+        "unit_price_paise": 26200,
+        "line_total_paise": 52400
+      }
+    ]
+  }
+}
+```
+
+Monetary values are integer paise and are returned exactly as persisted. Pricing lines are ordered by persisted line number. The `pricing` field is omitted while an order is `PENDING` or `PRICING`, and remains omitted for `FAILED` orders. It is exposed only for a successful, finalized `PRICED` order. GET requests read PostgreSQL only and do not call the pricing provider.
+
 ## Idempotency and transaction behavior
 
 `POST /v1/orders` requires `Idempotency-Key`. Requests are validated and normalized before hashing (SHA-256 over canonical JSON). PostgreSQL's primary key on `(scope, idempotency_key)` is authoritative.
