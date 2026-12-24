@@ -169,3 +169,47 @@ func TestPricingAPIRejectsInvalidConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestPricingWorkerDefaultsAndIndependentIdentity(t *testing.T) {
+	cfg, err := LoadPricingWorkerFromLookup(func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConsumerGroup != "orderflow-pricing-v1" || cfg.InboxConsumer != "orderflow-pricing-v1" || cfg.Concurrency != 4 || cfg.ClaimBatchSize != cfg.Concurrency || cfg.DatabaseQueryTimeout != 3*time.Second || cfg.ShutdownGrace != 30*time.Second {
+		t.Fatalf("unexpected pricing worker defaults: %#v", cfg)
+	}
+	values := map[string]string{
+		"ORDERFLOW_PRICING_WORKER_KAFKA_CONSUMER_GROUP": "pricing-group-a",
+		"ORDERFLOW_PRICING_WORKER_INBOX_CONSUMER":       "pricing-inbox-a",
+		"ORDERFLOW_PRICING_WORKER_CONCURRENCY":          "8",
+		"ORDERFLOW_PRICING_WORKER_LEASE_DURATION":       "45s",
+		"ORDERFLOW_PRICING_WORKER_LEASE_RENEWAL":        "10s",
+		"ORDERFLOW_PRICING_WORKER_MAX_DISPATCHES":       "3",
+	}
+	cfg, err = LoadPricingWorkerFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConsumerGroup != "pricing-group-a" || cfg.InboxConsumer != "pricing-inbox-a" || cfg.Concurrency != 8 || cfg.LeaseDuration != 45*time.Second || cfg.MaximumDispatches != 3 {
+		t.Fatalf("unexpected pricing worker overrides: %#v", cfg)
+	}
+}
+
+func TestPricingWorkerRejectsInvalidConfiguration(t *testing.T) {
+	for _, values := range []map[string]string{
+		{"ORDERFLOW_PRICING_WORKER_CONCURRENCY": "0"},
+		{"ORDERFLOW_PRICING_WORKER_CONCURRENCY": "129"},
+		{"ORDERFLOW_PRICING_WORKER_LEASE_DURATION": "500ms"},
+		{"ORDERFLOW_PRICING_WORKER_LEASE_RENEWAL": "30s"},
+		{"ORDERFLOW_PRICING_WORKER_MAX_DISPATCHES": "0"},
+		{"ORDERFLOW_PRICING_WORKER_RETRY_MAX_DELAY": "500ms"},
+		{"ORDERFLOW_PRICING_WORKER_LEASE_DURATION": "10s", "ORDERFLOW_PRICING_WORKER_LEASE_RENEWAL": "4s"},
+		{"ORDERFLOW_DB_QUERY_TIMEOUT": "11s"},
+		{"ORDERFLOW_PRICING_WORKER_SHUTDOWN_GRACE": "0s"},
+		{"ORDERFLOW_PRICING_WORKER_SHUTDOWN_GRACE": "11m"},
+	} {
+		if _, err := LoadPricingWorkerFromLookup(func(key string) (string, bool) { value, ok := values[key]; return value, ok }); err == nil {
+			t.Fatalf("expected invalid pricing worker config: %#v", values)
+		}
+	}
+}

@@ -48,6 +48,73 @@ type PricingAPIConfig struct {
 	MaxResponseBytes int64
 }
 
+// PricingWorkerConfig contains bounded settings and identities for the pricing consumer.
+// Its Kafka group and inbox consumer identity are service-specific and must not be
+// shared with inventory or notification consumers.
+type PricingWorkerConfig struct {
+	ConsumerGroup        string
+	InboxConsumer        string
+	ScannerInterval      time.Duration
+	Concurrency          int
+	ClaimBatchSize       int
+	DatabaseQueryTimeout time.Duration
+	LeaseDuration        time.Duration
+	LeaseRenewal         time.Duration
+	MaximumDispatches    int
+	RetryBaseDelay       time.Duration
+	RetryMaximumDelay    time.Duration
+	ShutdownGrace        time.Duration
+}
+
+func LoadPricingWorker() (PricingWorkerConfig, error) {
+	return LoadPricingWorkerFromLookup(os.LookupEnv)
+}
+
+func LoadPricingWorkerFromLookup(lookup func(string) (string, bool)) (PricingWorkerConfig, error) {
+	cfg := PricingWorkerConfig{
+		ConsumerGroup: lookupString(lookup, "ORDERFLOW_PRICING_WORKER_KAFKA_CONSUMER_GROUP", "orderflow-pricing-v1"),
+		InboxConsumer: lookupString(lookup, "ORDERFLOW_PRICING_WORKER_INBOX_CONSUMER", "orderflow-pricing-v1"),
+	}
+	var err error
+	if cfg.ScannerInterval, err = durationEnv(lookup, "ORDERFLOW_PRICING_WORKER_SCANNER_INTERVAL", time.Second); err != nil || cfg.ScannerInterval < 10*time.Millisecond || cfg.ScannerInterval > time.Minute {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_SCANNER_INTERVAL must be from 10ms to 1m")
+	}
+	if cfg.Concurrency, err = intEnv(lookup, "ORDERFLOW_PRICING_WORKER_CONCURRENCY", 4); err != nil || cfg.Concurrency < 1 || cfg.Concurrency > 128 {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_CONCURRENCY must be from 1 to 128")
+	}
+	cfg.ClaimBatchSize = cfg.Concurrency
+	if cfg.DatabaseQueryTimeout, err = durationEnv(lookup, "ORDERFLOW_DB_QUERY_TIMEOUT", 3*time.Second); err != nil || cfg.DatabaseQueryTimeout <= 0 || cfg.DatabaseQueryTimeout > 2*time.Minute {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_DB_QUERY_TIMEOUT for the pricing worker must be positive and at most 2m")
+	}
+	if cfg.LeaseDuration, err = durationEnv(lookup, "ORDERFLOW_PRICING_WORKER_LEASE_DURATION", 30*time.Second); err != nil || cfg.LeaseDuration < time.Second || cfg.LeaseDuration > 10*time.Minute {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_LEASE_DURATION must be from 1s to 10m")
+	}
+	if cfg.LeaseRenewal, err = durationEnv(lookup, "ORDERFLOW_PRICING_WORKER_LEASE_RENEWAL", 5*time.Second); err != nil || cfg.LeaseRenewal <= 0 || cfg.LeaseRenewal >= cfg.LeaseDuration {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_LEASE_RENEWAL must be positive and shorter than the lease")
+	}
+	// Reserve at least half of the lease for a delayed renewal and its bounded
+	// database round trip: one cadence plus one query timeout must fit in half.
+	if cfg.LeaseRenewal > cfg.LeaseDuration/2 || cfg.DatabaseQueryTimeout > cfg.LeaseDuration/2-cfg.LeaseRenewal {
+		return PricingWorkerConfig{}, fmt.Errorf("pricing worker lease must be at least twice the renewal interval plus database query timeout")
+	}
+	if cfg.MaximumDispatches, err = intEnv(lookup, "ORDERFLOW_PRICING_WORKER_MAX_DISPATCHES", 5); err != nil || cfg.MaximumDispatches < 1 || cfg.MaximumDispatches > 100 {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_MAX_DISPATCHES must be from 1 to 100")
+	}
+	if cfg.RetryBaseDelay, err = durationEnv(lookup, "ORDERFLOW_PRICING_WORKER_RETRY_BASE_DELAY", time.Second); err != nil || cfg.RetryBaseDelay <= 0 || cfg.RetryBaseDelay > time.Hour {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_RETRY_BASE_DELAY must be positive and at most 1h")
+	}
+	if cfg.RetryMaximumDelay, err = durationEnv(lookup, "ORDERFLOW_PRICING_WORKER_RETRY_MAX_DELAY", time.Minute); err != nil || cfg.RetryMaximumDelay < cfg.RetryBaseDelay || cfg.RetryMaximumDelay > 24*time.Hour {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_RETRY_MAX_DELAY must be at least the base delay and at most 24h")
+	}
+	if cfg.ShutdownGrace, err = durationEnv(lookup, "ORDERFLOW_PRICING_WORKER_SHUTDOWN_GRACE", 30*time.Second); err != nil || cfg.ShutdownGrace <= 0 || cfg.ShutdownGrace > 10*time.Minute {
+		return PricingWorkerConfig{}, fmt.Errorf("ORDERFLOW_PRICING_WORKER_SHUTDOWN_GRACE must be positive and at most 10m")
+	}
+	if strings.TrimSpace(cfg.ConsumerGroup) == "" || strings.TrimSpace(cfg.InboxConsumer) == "" {
+		return PricingWorkerConfig{}, fmt.Errorf("pricing worker Kafka group and inbox consumer identity must not be empty")
+	}
+	return cfg, nil
+}
+
 func LoadPricingAPI() (PricingAPIConfig, error) {
 	return LoadPricingAPIFromLookup(os.LookupEnv)
 }
