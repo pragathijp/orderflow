@@ -13,8 +13,10 @@ type OrderState string
 const OrderStatePending OrderState = "PENDING"
 
 const (
-	EventPricingCompleted = "pricing.completed"
-	EventPricingFailed    = "pricing.failed"
+	EventPricingCompleted  = "pricing.completed"
+	EventPricingFailed     = "pricing.failed"
+	EventInventoryReserved = "inventory.reserved"
+	EventInventoryFailed   = "inventory.failed"
 )
 
 type CreateOrderItem struct {

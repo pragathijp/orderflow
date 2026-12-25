@@ -66,6 +66,20 @@ type PricingWorkerConfig struct {
 	ShutdownGrace        time.Duration
 }
 
+type InventoryWorkerConfig struct {
+	ConsumerGroup        string
+	InboxConsumer        string
+	ScannerInterval      time.Duration
+	Concurrency          int
+	ClaimBatchSize       int
+	DatabaseQueryTimeout time.Duration
+	LeaseDuration        time.Duration
+	LeaseRenewal         time.Duration
+	RetryBaseDelay       time.Duration
+	RetryMaximumDelay    time.Duration
+	ShutdownGrace        time.Duration
+}
+
 func LoadPricingWorker() (PricingWorkerConfig, error) {
 	return LoadPricingWorkerFromLookup(os.LookupEnv)
 }
@@ -111,6 +125,50 @@ func LoadPricingWorkerFromLookup(lookup func(string) (string, bool)) (PricingWor
 	}
 	if strings.TrimSpace(cfg.ConsumerGroup) == "" || strings.TrimSpace(cfg.InboxConsumer) == "" {
 		return PricingWorkerConfig{}, fmt.Errorf("pricing worker Kafka group and inbox consumer identity must not be empty")
+	}
+	return cfg, nil
+}
+
+func LoadInventoryWorker() (InventoryWorkerConfig, error) {
+	return LoadInventoryWorkerFromLookup(os.LookupEnv)
+}
+
+func LoadInventoryWorkerFromLookup(lookup func(string) (string, bool)) (InventoryWorkerConfig, error) {
+	cfg := InventoryWorkerConfig{
+		ConsumerGroup: lookupString(lookup, "ORDERFLOW_INVENTORY_WORKER_KAFKA_CONSUMER_GROUP", "orderflow-inventory-v1"),
+		InboxConsumer: lookupString(lookup, "ORDERFLOW_INVENTORY_WORKER_INBOX_CONSUMER", "orderflow-inventory-v1"),
+	}
+	var err error
+	if cfg.ScannerInterval, err = durationEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_SCANNER_INTERVAL", time.Second); err != nil || cfg.ScannerInterval < 10*time.Millisecond || cfg.ScannerInterval > time.Minute {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_SCANNER_INTERVAL must be from 10ms to 1m")
+	}
+	if cfg.Concurrency, err = intEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_CONCURRENCY", 4); err != nil || cfg.Concurrency < 1 || cfg.Concurrency > 128 {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_CONCURRENCY must be from 1 to 128")
+	}
+	cfg.ClaimBatchSize = cfg.Concurrency
+	if cfg.DatabaseQueryTimeout, err = durationEnv(lookup, "ORDERFLOW_DB_QUERY_TIMEOUT", 3*time.Second); err != nil || cfg.DatabaseQueryTimeout <= 0 || cfg.DatabaseQueryTimeout > 2*time.Minute {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_DB_QUERY_TIMEOUT for the inventory worker must be positive and at most 2m")
+	}
+	if cfg.LeaseDuration, err = durationEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_LEASE_DURATION", 30*time.Second); err != nil || cfg.LeaseDuration < time.Second || cfg.LeaseDuration > 10*time.Minute {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_LEASE_DURATION must be from 1s to 10m")
+	}
+	if cfg.LeaseRenewal, err = durationEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_LEASE_RENEWAL", 5*time.Second); err != nil || cfg.LeaseRenewal <= 0 || cfg.LeaseRenewal >= cfg.LeaseDuration {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_LEASE_RENEWAL must be positive and shorter than the lease")
+	}
+	if cfg.LeaseRenewal > cfg.LeaseDuration/2 || cfg.DatabaseQueryTimeout > cfg.LeaseDuration/2-cfg.LeaseRenewal {
+		return InventoryWorkerConfig{}, fmt.Errorf("inventory worker lease must be at least twice the renewal interval plus database query timeout")
+	}
+	if cfg.RetryBaseDelay, err = durationEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_RETRY_BASE_DELAY", time.Second); err != nil || cfg.RetryBaseDelay <= 0 || cfg.RetryBaseDelay > time.Hour {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_RETRY_BASE_DELAY must be positive and at most 1h")
+	}
+	if cfg.RetryMaximumDelay, err = durationEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_RETRY_MAX_DELAY", time.Minute); err != nil || cfg.RetryMaximumDelay < cfg.RetryBaseDelay || cfg.RetryMaximumDelay > 24*time.Hour {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_RETRY_MAX_DELAY must be at least the base delay and at most 24h")
+	}
+	if cfg.ShutdownGrace, err = durationEnv(lookup, "ORDERFLOW_INVENTORY_WORKER_SHUTDOWN_GRACE", 30*time.Second); err != nil || cfg.ShutdownGrace <= 0 || cfg.ShutdownGrace > 10*time.Minute {
+		return InventoryWorkerConfig{}, fmt.Errorf("ORDERFLOW_INVENTORY_WORKER_SHUTDOWN_GRACE must be positive and at most 10m")
+	}
+	if strings.TrimSpace(cfg.ConsumerGroup) == "" || strings.TrimSpace(cfg.InboxConsumer) == "" {
+		return InventoryWorkerConfig{}, fmt.Errorf("inventory worker Kafka group and inbox consumer identity must not be empty")
 	}
 	return cfg, nil
 }

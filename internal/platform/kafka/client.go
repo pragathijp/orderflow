@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -79,12 +80,22 @@ func Handle(ctx context.Context, consumer string, record Record, inbox InboxRece
 	if len(quarantine) == 1 {
 		quarantineWriter = quarantine[0]
 	}
+	var envelopeType struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(record.Value, &envelopeType) == nil && envelopeType.Type != "" &&
+		!supportedInboxEvent(envelopeType.Type) {
+		return quarantineAndCommit(ctx, consumer, record, "unsupported_event_type", "event type is not supported by this consumer", quarantineWriter, committer)
+	}
 	event, err := eventcontract.Unmarshal(record.Value)
 	if err != nil {
 		return quarantineAndCommit(ctx, consumer, record, "malformed_event", "event envelope failed validation", quarantineWriter, committer)
 	}
 	if string(record.Key) != event.Aggregate.ID {
 		return quarantineAndCommit(ctx, consumer, record, "kafka_key_mismatch", "Kafka key does not match aggregate id", quarantineWriter, committer)
+	}
+	if validator, ok := inbox.(EventTypeValidator); ok && !validator.AcceptEventType(event.Type) {
+		return quarantineAndCommit(ctx, consumer, record, "unsupported_event_type", "event type is not supported by this consumer", quarantineWriter, committer)
 	}
 	if !supportedInboxEvent(event.Type) {
 		return quarantineAndCommit(ctx, consumer, record, "unsupported_event_type", "event type is not supported by this consumer", quarantineWriter, committer)
@@ -102,6 +113,10 @@ func Handle(ctx context.Context, consumer string, record Record, inbox InboxRece
 type InboxConflict interface {
 	error
 	InboxConflict() bool
+}
+
+type EventTypeValidator interface {
+	AcceptEventType(string) bool
 }
 
 func quarantineAndCommit(ctx context.Context, consumer string, record Record, reasonCode, reasonDetail string, quarantine QuarantineWriter, committer OffsetCommitter) error {

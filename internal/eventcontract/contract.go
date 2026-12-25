@@ -114,6 +114,24 @@ func Validate(event domain.EventEnvelope) error {
 			return errors.New("pricing.failed requires matching order id, bounded failure_code and nonnegative attempt_count")
 		}
 	}
+	if event.Type == domain.EventInventoryReserved {
+		var data domain.InventoryReservedData
+		if err := json.Unmarshal(trimmed, &data); err != nil {
+			return fmt.Errorf("decode inventory.reserved data: %w", err)
+		}
+		if !validUUID(data.OrderID) || data.OrderID != event.Aggregate.ID || !validUUID(data.ReservationAttemptID) || event.Aggregate.Version != 5 {
+			return errors.New("inventory.reserved requires matching order id, reservation attempt UUID and aggregate version 5")
+		}
+	}
+	if event.Type == domain.EventInventoryFailed {
+		var data domain.InventoryFailedData
+		if err := json.Unmarshal(trimmed, &data); err != nil {
+			return fmt.Errorf("decode inventory.failed data: %w", err)
+		}
+		if !validUUID(data.OrderID) || data.OrderID != event.Aggregate.ID || !validUUID(data.ReservationAttemptID) || event.Aggregate.Version != 4 || data.FailureCode != "insufficient_stock" {
+			return errors.New("inventory.failed requires matching order id, reservation attempt UUID, aggregate version 4 and insufficient_stock failure code")
+		}
+	}
 	return nil
 }
 

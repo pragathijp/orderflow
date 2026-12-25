@@ -74,3 +74,32 @@ func TestPricingEventContracts(t *testing.T) {
 		t.Fatal("invalid pricing.failed accepted")
 	}
 }
+
+func TestInventoryEventContracts(t *testing.T) {
+	base := validEvent()
+	base.Aggregate.Version = 5
+	base.Type = domain.EventInventoryReserved
+	base.Data, _ = json.Marshal(domain.InventoryReservedData{
+		OrderID:              orderID,
+		ReservationAttemptID: "57afcf98-7c9e-4b09-b1d0-0f5b587344ae",
+	})
+	if err := Validate(base); err != nil {
+		t.Fatalf("valid inventory.reserved rejected: %v", err)
+	}
+
+	base.Aggregate.Version = 4
+	base.Type = domain.EventInventoryFailed
+	base.Data, _ = json.Marshal(domain.InventoryFailedData{
+		OrderID:              orderID,
+		ReservationAttemptID: "57afcf98-7c9e-4b09-b1d0-0f5b587344ae",
+		FailureCode:          domain.InventoryFailureInsufficientStock,
+	})
+	if err := Validate(base); err != nil {
+		t.Fatalf("valid inventory.failed rejected: %v", err)
+	}
+
+	base.Aggregate.Version = 3
+	if err := Validate(base); err == nil {
+		t.Fatal("inventory.failed accepted with wrong aggregate version")
+	}
+}
