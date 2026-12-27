@@ -72,9 +72,9 @@ func (s *Store) AcceptOrder(ctx context.Context, key string, request domain.Crea
 	}()
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO orders (id, customer_reference, state, currency, aggregate_version, created_at, updated_at)
-		VALUES ($1, NULLIF($2, ''), 'PENDING', $3, 1, $4, $4)`,
-		orderID, request.CustomerReference, request.Currency, now)
+		INSERT INTO orders (id, customer_reference, notification_email, state, currency, aggregate_version, created_at, updated_at)
+		VALUES ($1, NULLIF($2, ''), NULLIF($3, ''), 'PENDING', $4, 1, $5, $5)`,
+		orderID, request.CustomerReference, request.NotificationEmail, request.Currency, now)
 	if err != nil {
 		return domain.AcceptedOrder{}, fmt.Errorf("insert order: %w", err)
 	}

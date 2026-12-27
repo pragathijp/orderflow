@@ -90,6 +90,10 @@ func TestCreateOrderValidation(t *testing.T) {
 		{name: "unsupported currency", body: `{"currency":"USD","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusBadRequest},
 		{name: "unknown JSON field", body: `{"currency":"INR","items":[{"sku":"A","quantity":1}],"price":1}`, key: "key", wantStatus: http.StatusBadRequest},
 		{name: "extra JSON value", body: `{"currency":"INR","items":[{"sku":"A","quantity":1}]} {}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "invalid notification email", body: `{"notification_email":"not-an-email","currency":"INR","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "display name notification email", body: `{"notification_email":"Buyer <buyer@example.com>","currency":"INR","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusBadRequest},
+		{name: "valid notification email", body: `{"notification_email":"Buyer@EXAMPLE.COM","currency":"INR","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusAccepted},
+		{name: "omitted notification email stays valid", body: `{"customer_reference":"cust-7","currency":"INR","items":[{"sku":"A","quantity":1}]}`, key: "key", wantStatus: http.StatusAccepted},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
