@@ -341,11 +341,12 @@ func (r *InventoryRepository) FinalizeSuccessTx(ctx context.Context, tx pgx.Tx, 
 	if err := r.verifyTerminalIdentityTx(ctx, tx, claim, operationID); err != nil {
 		return err
 	}
-	var attemptOrderID, outcome, failureCode string
+	var attemptOrderID, outcome, failureCode, currency string
+	var totalPaise int64
 	err := tx.QueryRow(ctx, `
-		SELECT order_id::text,outcome,COALESCE(failure_code,'')
+		SELECT order_id::text,outcome,COALESCE(failure_code,''),COALESCE(currency,''),COALESCE(total_paise,0)
 		FROM inventory_reservation_attempts WHERE id=$1 FOR UPDATE`, operationID).
-		Scan(&attemptOrderID, &outcome, &failureCode)
+		Scan(&attemptOrderID, &outcome, &failureCode, &currency, &totalPaise)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrInventoryAttemptInProgress
 	}
@@ -356,10 +357,10 @@ func (r *InventoryRepository) FinalizeSuccessTx(ctx context.Context, tx pgx.Tx, 
 		return ErrInventoryOperationConflict
 	}
 
-	var state string
+	var state, notificationEmail string
 	var version int64
-	err = tx.QueryRow(ctx, `SELECT state,aggregate_version FROM orders WHERE id=$1 FOR UPDATE`, attemptOrderID).
-		Scan(&state, &version)
+	err = tx.QueryRow(ctx, `SELECT state,aggregate_version,COALESCE(notification_email,'') FROM orders WHERE id=$1 FOR UPDATE`, attemptOrderID).
+		Scan(&state, &version, &notificationEmail)
 	if err != nil {
 		return fmt.Errorf("lock order for inventory success: %w", err)
 	}
@@ -406,6 +407,22 @@ func (r *InventoryRepository) FinalizeSuccessTx(ctx context.Context, tx pgx.Tx, 
 	if err := insertInventoryOutboxTx(ctx, tx, event, payload); err != nil {
 		return err
 	}
+	if err := insertInventoryNotificationTx(
+		ctx,
+		tx,
+		event,
+		notificationEmail,
+		domain.NotificationTypeOrderConfirmedEmail,
+		domain.NotificationTemplateOrderConfirmed,
+		domain.OrderConfirmedNotificationData{
+			OrderID:              attemptOrderID,
+			ReservationAttemptID: operationID,
+			Currency:             currency,
+			TotalPaise:           totalPaise,
+		},
+	); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -432,10 +449,10 @@ func (r *InventoryRepository) FinalizeFailureTx(ctx context.Context, tx pgx.Tx, 
 		return ErrInventoryOperationConflict
 	}
 
-	var state string
+	var state, notificationEmail string
 	var version int64
-	err = tx.QueryRow(ctx, `SELECT state,aggregate_version FROM orders WHERE id=$1 FOR UPDATE`, attemptOrderID).
-		Scan(&state, &version)
+	err = tx.QueryRow(ctx, `SELECT state,aggregate_version,COALESCE(notification_email,'') FROM orders WHERE id=$1 FOR UPDATE`, attemptOrderID).
+		Scan(&state, &version, &notificationEmail)
 	if err != nil {
 		return fmt.Errorf("lock order for inventory failure: %w", err)
 	}
@@ -473,6 +490,21 @@ func (r *InventoryRepository) FinalizeFailureTx(ctx context.Context, tx pgx.Tx, 
 		return fmt.Errorf("encode inventory.failed event: %w", err)
 	}
 	if err := insertInventoryOutboxTx(ctx, tx, event, payload); err != nil {
+		return err
+	}
+	if err := insertInventoryNotificationTx(
+		ctx,
+		tx,
+		event,
+		notificationEmail,
+		domain.NotificationTypeOrderInventoryFailedEmail,
+		domain.NotificationTemplateOrderInventoryFailed,
+		domain.OrderInventoryFailedNotificationData{
+			OrderID:              attemptOrderID,
+			ReservationAttemptID: operationID,
+			FailureCode:          domain.InventoryFailureInsufficientStock,
+		},
+	); err != nil {
 		return err
 	}
 	return nil

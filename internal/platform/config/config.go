@@ -80,6 +80,91 @@ type InventoryWorkerConfig struct {
 	ShutdownGrace        time.Duration
 }
 
+// RabbitMQConfig holds validated settings for the durable notification
+// outbox relay and RabbitMQ publisher. URL may contain credentials and must
+// never be logged.
+type RabbitMQConfig struct {
+	URL             string
+	Exchange        string
+	Queue           string
+	BindingKey      string
+	DLX             string
+	DLQ             string
+	DLQRoutingKey   string
+	DialTimeout     time.Duration
+	PublishTimeout  time.Duration
+	RelayBatchSize  int
+	RelayPoll       time.Duration
+	ClaimLease      time.Duration
+	RetryBaseDelay  time.Duration
+	RetryMaxDelay   time.Duration
+	DBQueryTimeout  time.Duration
+	ShutdownTimeout time.Duration
+}
+
+func LoadRabbitMQ() (RabbitMQConfig, error) {
+	return LoadRabbitMQFromLookup(os.LookupEnv)
+}
+
+func LoadRabbitMQFromLookup(lookup func(string) (string, bool)) (RabbitMQConfig, error) {
+	cfg := RabbitMQConfig{
+		URL:           lookupString(lookup, "ORDERFLOW_RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672/"),
+		Exchange:      lookupString(lookup, "ORDERFLOW_RABBITMQ_EXCHANGE", "orderflow.notifications"),
+		Queue:         lookupString(lookup, "ORDERFLOW_RABBITMQ_QUEUE", "notification.email.v1"),
+		BindingKey:    lookupString(lookup, "ORDERFLOW_RABBITMQ_BINDING_KEY", "notification.email.#"),
+		DLX:           lookupString(lookup, "ORDERFLOW_RABBITMQ_DLX", "orderflow.notifications.dlx"),
+		DLQ:           lookupString(lookup, "ORDERFLOW_RABBITMQ_DLQ", "notification.email.dlq"),
+		DLQRoutingKey: lookupString(lookup, "ORDERFLOW_RABBITMQ_DLQ_ROUTING_KEY", "notification.email.dlq"),
+	}
+	parsed, err := url.Parse(cfg.URL)
+	if err != nil || (parsed.Scheme != "amqp" && parsed.Scheme != "amqps") || parsed.Host == "" || parsed.Hostname() == "" || parsed.Opaque != "" || parsed.Fragment != "" {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_RABBITMQ_URL must be a valid amqp:// or amqps:// URL")
+	}
+	if port := parsed.Port(); port != "" {
+		if portNumber, portErr := strconv.Atoi(port); portErr != nil || portNumber < 1 || portNumber > 65535 {
+			return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_RABBITMQ_URL must contain a valid port")
+		}
+	}
+	if strings.TrimSpace(cfg.Exchange) == "" || strings.TrimSpace(cfg.Queue) == "" ||
+		strings.TrimSpace(cfg.BindingKey) == "" || strings.TrimSpace(cfg.DLX) == "" ||
+		strings.TrimSpace(cfg.DLQ) == "" || strings.TrimSpace(cfg.DLQRoutingKey) == "" {
+		return RabbitMQConfig{}, fmt.Errorf("RabbitMQ exchange, queue, binding key, DLX, DLQ, and DLQ routing key must not be empty")
+	}
+	if cfg.DialTimeout, err = durationEnv(lookup, "ORDERFLOW_RABBITMQ_DIAL_TIMEOUT", 5*time.Second); err != nil || cfg.DialTimeout < 10*time.Millisecond || cfg.DialTimeout > 2*time.Minute {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_RABBITMQ_DIAL_TIMEOUT must be from 10ms to 2m")
+	}
+	if cfg.PublishTimeout, err = durationEnv(lookup, "ORDERFLOW_RABBITMQ_PUBLISH_TIMEOUT", 5*time.Second); err != nil || cfg.PublishTimeout < 10*time.Millisecond || cfg.PublishTimeout > 2*time.Minute {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_RABBITMQ_PUBLISH_TIMEOUT must be from 10ms to 2m")
+	}
+	if cfg.RelayBatchSize, err = intEnv(lookup, "ORDERFLOW_NOTIFICATION_RELAY_BATCH_SIZE", 50); err != nil || cfg.RelayBatchSize < 1 || cfg.RelayBatchSize > 1000 {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_RELAY_BATCH_SIZE must be from 1 to 1000")
+	}
+	if cfg.RelayPoll, err = durationEnv(lookup, "ORDERFLOW_NOTIFICATION_RELAY_POLL_INTERVAL", time.Second); err != nil || cfg.RelayPoll < 10*time.Millisecond || cfg.RelayPoll > time.Minute {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_RELAY_POLL_INTERVAL must be from 10ms to 1m")
+	}
+	if cfg.DBQueryTimeout, err = durationEnv(lookup, "ORDERFLOW_DB_QUERY_TIMEOUT", 3*time.Second); err != nil || cfg.DBQueryTimeout <= 0 || cfg.DBQueryTimeout > 2*time.Minute {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_DB_QUERY_TIMEOUT must be positive and at most 2m")
+	}
+	if cfg.ClaimLease, err = durationEnv(lookup, "ORDERFLOW_NOTIFICATION_CLAIM_LEASE", 10*time.Minute); err != nil || cfg.ClaimLease <= 0 {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_CLAIM_LEASE must be positive")
+	}
+	maxDuration := time.Duration(1<<63 - 1)
+	perMessage := cfg.PublishTimeout + cfg.DBQueryTimeout
+	if perMessage < cfg.PublishTimeout || perMessage > (maxDuration-cfg.DBQueryTimeout)/time.Duration(cfg.RelayBatchSize) || cfg.ClaimLease < perMessage*time.Duration(cfg.RelayBatchSize)+cfg.DBQueryTimeout {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_CLAIM_LEASE must cover a serial publish and database acknowledgement for the full batch")
+	}
+	if cfg.RetryBaseDelay, err = durationEnv(lookup, "ORDERFLOW_NOTIFICATION_RETRY_BASE_DELAY", time.Second); err != nil || cfg.RetryBaseDelay <= 0 || cfg.RetryBaseDelay > time.Hour {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_RETRY_BASE_DELAY must be positive and at most 1h")
+	}
+	if cfg.RetryMaxDelay, err = durationEnv(lookup, "ORDERFLOW_NOTIFICATION_RETRY_MAX_DELAY", time.Minute); err != nil || cfg.RetryMaxDelay < cfg.RetryBaseDelay || cfg.RetryMaxDelay > 24*time.Hour {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_RETRY_MAX_DELAY must be at least base delay and at most 24h")
+	}
+	if cfg.ShutdownTimeout, err = durationEnv(lookup, "ORDERFLOW_NOTIFICATION_SHUTDOWN_TIMEOUT", 30*time.Second); err != nil || cfg.ShutdownTimeout <= 0 || cfg.ShutdownTimeout > 10*time.Minute {
+		return RabbitMQConfig{}, fmt.Errorf("ORDERFLOW_NOTIFICATION_SHUTDOWN_TIMEOUT must be positive and at most 10m")
+	}
+	return cfg, nil
+}
+
 func LoadPricingWorker() (PricingWorkerConfig, error) {
 	return LoadPricingWorkerFromLookup(os.LookupEnv)
 }

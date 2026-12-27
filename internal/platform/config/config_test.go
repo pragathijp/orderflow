@@ -213,3 +213,65 @@ func TestPricingWorkerRejectsInvalidConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestRabbitMQDefaultsAndOverrides(t *testing.T) {
+	cfg, err := LoadRabbitMQFromLookup(func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Exchange != "orderflow.notifications" || cfg.Queue != "notification.email.v1" ||
+		cfg.BindingKey != "notification.email.#" || cfg.DLX != "orderflow.notifications.dlx" ||
+		cfg.DLQ != "notification.email.dlq" || cfg.RelayBatchSize != 50 {
+		t.Fatalf("unexpected RabbitMQ defaults: %#v", cfg)
+	}
+	values := map[string]string{
+		"ORDERFLOW_RABBITMQ_URL":                     "amqps://user:pass@rmq.internal:5671/orderflow",
+		"ORDERFLOW_RABBITMQ_EXCHANGE":                "custom.notifications",
+		"ORDERFLOW_RABBITMQ_QUEUE":                   "custom.email.v1",
+		"ORDERFLOW_RABBITMQ_BINDING_KEY":             "custom.email.#",
+		"ORDERFLOW_NOTIFICATION_RELAY_BATCH_SIZE":    "10",
+		"ORDERFLOW_RABBITMQ_PUBLISH_TIMEOUT":         "2s",
+		"ORDERFLOW_DB_QUERY_TIMEOUT":                 "1s",
+		"ORDERFLOW_NOTIFICATION_CLAIM_LEASE":         "1m",
+		"ORDERFLOW_NOTIFICATION_RETRY_BASE_DELAY":    "2s",
+		"ORDERFLOW_NOTIFICATION_RETRY_MAX_DELAY":     "30s",
+		"ORDERFLOW_NOTIFICATION_RELAY_POLL_INTERVAL": "500ms",
+	}
+	cfg, err = LoadRabbitMQFromLookup(func(key string) (string, bool) { v, ok := values[key]; return v, ok })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Exchange != "custom.notifications" || cfg.RelayBatchSize != 10 || cfg.ClaimLease != time.Minute || cfg.RetryMaxDelay != 30*time.Second {
+		t.Fatalf("unexpected RabbitMQ overrides: %#v", cfg)
+	}
+}
+
+func TestRabbitMQRejectsInvalidConfigurationWithoutLeakingURL(t *testing.T) {
+	for _, values := range []map[string]string{
+		{"ORDERFLOW_RABBITMQ_URL": "http://secret-user:super-secret@127.0.0.1:5672/"},
+		{"ORDERFLOW_RABBITMQ_URL": "amqp://secret-user:super-secret@127.0.0.1:99999/"},
+		{"ORDERFLOW_NOTIFICATION_RELAY_BATCH_SIZE": "10", "ORDERFLOW_RABBITMQ_PUBLISH_TIMEOUT": "5s", "ORDERFLOW_NOTIFICATION_CLAIM_LEASE": "20s"},
+		{"ORDERFLOW_NOTIFICATION_RETRY_BASE_DELAY": "10s", "ORDERFLOW_NOTIFICATION_RETRY_MAX_DELAY": "5s"},
+		{"ORDERFLOW_RABBITMQ_DIAL_TIMEOUT": "1ms"},
+		{"ORDERFLOW_RABBITMQ_PUBLISH_TIMEOUT": "5m"},
+		{"ORDERFLOW_NOTIFICATION_RELAY_BATCH_SIZE": "0"},
+		{"ORDERFLOW_NOTIFICATION_SHUTDOWN_TIMEOUT": "0s"},
+	} {
+		if _, err := LoadRabbitMQFromLookup(func(key string) (string, bool) { v, ok := values[key]; return v, ok }); err == nil {
+			t.Fatalf("expected invalid RabbitMQ config: %#v", values)
+		} else if contains(err.Error(), "super-secret") {
+			t.Fatalf("config error leaked secret credentials: %v", err)
+		}
+	}
+}
+
+func contains(haystack, needle string) bool {
+	return len(needle) > 0 && len(haystack) >= len(needle) && func() bool {
+		for i := 0; i <= len(haystack)-len(needle); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	}()
+}

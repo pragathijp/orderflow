@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/pragathijp/orderflow/internal/domain"
+	"github.com/pragathijp/orderflow/internal/notificationcontract"
 	"github.com/pragathijp/orderflow/internal/platform/postgres"
 )
 
@@ -115,6 +116,11 @@ func normalizeAndValidate(request *domain.CreateOrder) error {
 	if len(request.CustomerReference) > maxCustomerRef {
 		return errors.New("customer_reference must be at most 128 characters")
 	}
+	normalizedEmail, err := notificationcontract.NormalizeAndValidateEmail(request.NotificationEmail)
+	if err != nil {
+		return err
+	}
+	request.NotificationEmail = normalizedEmail
 	request.Currency = strings.ToUpper(strings.TrimSpace(request.Currency))
 	if !currencyPattern.MatchString(request.Currency) || request.Currency != "INR" {
 		return errors.New("currency must be INR")

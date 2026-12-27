@@ -26,6 +26,7 @@ type CreateOrderItem struct {
 
 type CreateOrder struct {
 	CustomerReference string            `json:"customer_reference,omitempty"`
+	NotificationEmail string            `json:"notification_email,omitempty"`
 	Currency          string            `json:"currency"`
 	Items             []CreateOrderItem `json:"items"`
 }
